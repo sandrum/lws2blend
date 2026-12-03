@@ -1,5 +1,11 @@
 # LightWave Scene Importer for Blender
 
+[![Build](https://github.com/sandrum/lws2blend/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/sandrum/lws2blend/actions/workflows/build.yml)
+[![Latest release](https://img.shields.io/github/v/release/sandrum/lws2blend)](https://github.com/sandrum/lws2blend/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/sandrum/lws2blend/total)](https://github.com/sandrum/lws2blend/releases)
+[![Blender 4.2+](https://img.shields.io/badge/Blender-4.2%2B-E87D0D?logo=blender&logoColor=white)](https://www.blender.org/download/)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
+
 A Blender add-on that imports **LightWave 3D scenes (`.lws`)** together with
 the **objects (`.lwo`)** they reference, and rebuilds them so they render and
 animate in Blender the way they did in LightWave.
