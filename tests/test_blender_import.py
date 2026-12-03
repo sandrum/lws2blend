@@ -205,3 +205,51 @@ def test_content_dir_ignores_absolute_object_paths(tmp_path):
         it.path = path
         sc.items.append(it)
     assert guess_content_dir(str(tmp_path / 'Scenes' / 'x.lws'), sc) == str(tmp_path)
+
+
+def test_missing_and_unreadable_objects_become_placeholders(legacy_dir):
+    """A missing or corrupt .lwo doesn't stop the import: its items become
+    empties so children, the camera target and the rest still come through."""
+    from lightwave_scene_importer import build_blender
+    src = (legacy_dir / 'Scenes' / 'old.lws').read_text()
+    # layer 1 (parent of layer 2, owner of the bone) from a missing file,
+    # layer 2 from a file that isn't an LWO
+    first = src.index('Objects/test.lwo')
+    src = src[:first] + 'Objects/gone.lwo' + src[first + len('Objects/test.lwo'):]
+    src = src.replace('Objects/test.lwo', 'Objects/bad.lwo')
+    scene = legacy_dir / 'Scenes' / 'missing.lws'
+    bad = legacy_dir / 'Objects' / 'bad.lwo'
+    scene.write_text(src)
+    bad.write_bytes(b'not a lightwave object')
+    try:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        sc, bl_of = build_blender.import_lws(str(scene))
+    finally:
+        scene.unlink()
+        bad.unlink()
+    assert set(sc.missing_objects) == {'Objects/gone.lwo', 'Objects/bad.lwo'}
+    assert sc.missing_objects['Objects/gone.lwo'] == 'not found'
+    ob = bpy.data.objects
+    gone, broken = ob['gone:Layer1'], ob['bad:Layer2']
+    assert gone.type == 'EMPTY' and gone['lw_missing_object'] == 'Objects/gone.lwo'
+    assert broken.type == 'EMPTY' and broken.parent == gone
+    assert gone.parent == ob['Rig']
+    assert ob['Cam'].constraints[0].target == ob['Rig']
+    assert not bpy.data.armatures
+
+
+def test_content_dir_found_despite_missing_objects(tmp_path):
+    from lightwave_scene_importer.build_blender import guess_content_dir
+    from lightwave_scene_importer.lws import Scene, Item
+    (tmp_path / 'Objects').mkdir()
+    (tmp_path / 'Objects' / 'a.lwo').write_bytes(b'')
+    (tmp_path / 'Scenes').mkdir()
+    sc = Scene()
+    for iid, path in (('10000000', 'Objects/a.lwo'), ('10000001', 'Objects/gone.lwo')):
+        it = Item('object', iid)
+        it.path = path
+        sc.items.append(it)
+    assert guess_content_dir(str(tmp_path / 'Scenes' / 'x.lws'), sc) == str(tmp_path)
+    # nothing resolves anywhere: fall back to the scene's folder
+    sc.items[0].path = 'Objects/also_gone.lwo'
+    assert guess_content_dir(str(tmp_path / 'Scenes' / 'x.lws'), sc) == str(tmp_path / 'Scenes')

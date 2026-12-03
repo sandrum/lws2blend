@@ -218,6 +218,7 @@ class MeshCache:
         self.objects = {}           # path -> LWObject
         self.meshes = {}            # (path, layer, pivot) -> (face_mesh, patch_mesh)
         self.materials = {}         # (path, surface) -> material
+        self.missing = {}           # path -> reason the object couldn't be read
 
     def lwo(self, path):
         if path not in self.objects:
@@ -270,7 +271,15 @@ class MeshCache:
         key = (path, layer_no, tuple(round(x, 6) for x in pivot))
         if key in self.meshes:
             return self.meshes[key]
-        obj = self.lwo(path)
+        if path in self.missing:
+            return (None, None, None)
+        try:
+            obj = self.lwo(path)
+        except Exception as e:                  # missing or unreadable: skip it
+            self.missing[path] = ('not found' if isinstance(e, FileNotFoundError)
+                                  else f'{type(e).__name__}: {e}')
+            _log(f'object {path} skipped ({self.missing[path]})')
+            return (None, None, None)
         layer = next((l for l in obj.layers if l.number == layer_no - 1), None)
         if layer is None:
             self.meshes[key] = (None, None, None)
@@ -412,6 +421,10 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
             data = fm if fm is not None else (pm if pm is not None else None)
             ob = bpy.data.objects.new(name, data)
             coll.objects.link(ob)
+            if it.path in cache.missing:
+                # keep a placeholder so children, targets and IK still work
+                ob.empty_display_type = 'CUBE'
+                ob['lw_missing_object'] = it.path
             if fm is not None and pm is not None:
                 # patches live in a child object so only they get subdivided
                 pob = bpy.data.objects.new(name + '.subpatch', pm)
@@ -572,6 +585,12 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
             scene.view_settings.look = 'None'
         except TypeError:
             pass
+    if cache.missing:
+        _log(f'{len(cache.missing)} object file(s) could not be loaded '
+             '(placeholder empties created):')
+        for path, why in sorted(cache.missing.items()):
+            _log(f'  {path}: {why}')
+    sc.missing_objects = dict(cache.missing)
     if matb is not None and matb.unsupported:
         _log('approximated/unsupported: ' + ', '.join(sorted(matb.unsupported)))
     _log(f'built {len(bl_of)} items in {time.time() - t0:.1f}s')
@@ -585,16 +604,22 @@ def guess_content_dir(lws_path, sc):
     # say nothing about where the content directory is.
     paths = [it.path for it in sc.items if it.kind == 'object' and it.path
              and not _is_abs_lw_path(it.path)]
+    # The folder (the scene's or a parent) where the most of them resolve
+    # wins, the nearest one on a tie, so a few missing files don't hide it.
+    paths = paths[:20]
     d = os.path.dirname(os.path.abspath(lws_path))
-    start = d
-    while True:
-        if paths and all(os.path.isfile(os.path.join(d, p.replace('\\', '/')))
-                         for p in paths[:20]):
-            return d
+    best, best_n = d, 0
+    while paths:
+        n = sum(os.path.isfile(os.path.join(d, p.replace('\\', '/'))) for p in paths)
+        if n > best_n:
+            best, best_n = d, n
+            if n == len(paths):
+                break
         parent = os.path.dirname(d)
         if parent == d:
-            return start
+            break
         d = parent
+    return best
 
 
 def _is_abs_lw_path(p):

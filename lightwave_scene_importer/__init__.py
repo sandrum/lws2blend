@@ -75,7 +75,7 @@ class IMPORT_SCENE_OT_lws(bpy.types.Operator, ImportHelper):
         if self.frame_mode == 'FIRST':
             sc = read_lws(self.filepath)
             frame = int(sc.settings.get('FirstFrame', [[1]])[0][0])
-        build_blender.import_lws(
+        sc, _ = build_blender.import_lws(
             self.filepath,
             content_dir=bpy.path.abspath(self.content_dir) or None,
             frame=frame,
@@ -86,6 +86,11 @@ class IMPORT_SCENE_OT_lws(bpy.types.Operator, ImportHelper):
             import_lights=self.import_lights,
             match_color=self.match_color,
             solve_object_ik=self.solve_object_ik)
+        if sc.missing_objects:
+            names = ', '.join(sorted(sc.missing_objects))
+            self.report({'WARNING'},
+                        f"{len(sc.missing_objects)} object file(s) not loaded, "
+                        f"placeholders created: {names}. Check the Content Directory.")
         return {'FINISHED'}
 
 

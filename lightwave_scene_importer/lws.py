@@ -83,6 +83,21 @@ class Envelope:
             return inc
         return 0.0
 
+    def _wrap(self, time, behavior):
+        """Map a time outside the keys back into them for the repeat (2),
+        oscillate (3) and offset (4) behaviours, as the SDK's range() does.
+        Returns (time, value offset)."""
+        first, last = self.keys[0], self.keys[-1]
+        span = last.time - first.time
+        n = math.floor((time - first.time) / span)     # cycle, < 0 before the keys
+        time -= n * span
+        offset = 0.0
+        if behavior == 3 and n % 2:                    # oscillate: odd cycles run backwards
+            time = last.time - time + first.time
+        elif behavior == 4:
+            offset = n * (last.value - first.value)
+        return time, offset
+
     def evaluate(self, time):
         keys = self.keys
         if not keys:
@@ -100,10 +115,7 @@ class Envelope:
             if self.pre == 5:                     # linear
                 out = self._outgoing(0) / (keys[1].time - first.time)
                 return out * (time - first.time) + first.value
-            n = math.floor((first.time - time) / span) + 1
-            time += n * span
-            if self.pre == 4:
-                offset = -n * (last.value - first.value)
+            time, offset = self._wrap(time, self.pre)
         elif time > last.time:
             if self.post == 0:
                 return 0.0
@@ -112,10 +124,7 @@ class Envelope:
             if self.post == 5:
                 inc = self._incoming(len(keys) - 1) / (last.time - keys[-2].time)
                 return inc * (time - last.time) + last.value
-            n = math.floor((time - last.time) / span) + 1
-            time -= n * span
-            if self.post == 4:
-                offset = n * (last.value - first.value)
+            time, offset = self._wrap(time, self.post)
 
         if time <= first.time:
             return first.value + offset
@@ -217,6 +226,7 @@ class Scene:
         self.cameras = []
         self.clips = []
         self.prop_envs = {}
+        self.missing_objects = {}   # set by the importer: path -> reason
 
     def item(self, item_id):
         return self.by_id.get(item_id)

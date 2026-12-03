@@ -1,6 +1,13 @@
 # Changelog
 
 ## Unreleased
+- Fix: envelopes with the Oscillate pre/post behaviour now play backwards
+  on every other cycle instead of repeating.
+- Missing or unreadable object files no longer stop the import: their items
+  become placeholder empties (keeping children, targets and IK), the files
+  are listed in the console and a warning is shown in Blender.
+- Content directory detection picks the folder where the most object paths
+  resolve, so a few missing files no longer make every object go missing.
 - Object IK (optional, *Solve Object IK*): items with a Goal Object pull
   their IK-controlled heading/pitch/bank channels onto the goal, within
   HLimits/PLimits/BLimits, solved per frame at import. Off by default:

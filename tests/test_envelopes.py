@@ -50,3 +50,25 @@ def test_repeat_post_behaviour():
 def test_offset_post_behaviour():
     e = env([(0, 0, 3), (1, 1, 3)], post=4)
     assert abs(e.evaluate(1.5) - 1.5) < 1e-9
+
+
+def test_oscillate_post_behaviour():
+    # odd cycles run backwards, even cycles forwards
+    e = env([(0, 0, 3), (10, 1, 3)], post=3)
+    assert abs(e.evaluate(1.25) - 7.5) < 1e-9
+    assert abs(e.evaluate(2.25) - 2.5) < 1e-9
+    assert abs(e.evaluate(2.0) - 0.0) < 1e-9
+
+
+def test_oscillate_pre_behaviour():
+    e = env([(0, 0, 3), (10, 1, 3)], pre=3)
+    assert abs(e.evaluate(-0.25) - 2.5) < 1e-9
+    assert abs(e.evaluate(-1.25) - 7.5) < 1e-9
+
+
+def test_repeat_and_offset_pre_behaviour():
+    e = env([(0, 0, 3), (1, 1, 3)], pre=2)
+    assert abs(e.evaluate(-0.75) - 0.25) < 1e-9
+    e = env([(0, 0, 3), (1, 1, 3)], pre=4)
+    assert abs(e.evaluate(-0.75) - -0.75) < 1e-9
+    assert abs(e.evaluate(-1.0) - -1.0) < 1e-9
