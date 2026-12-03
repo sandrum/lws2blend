@@ -18,14 +18,30 @@ import bpy
 LIGHT_TYPES = {0: 'SUN', 1: 'POINT', 2: 'SPOT', 3: 'AREA', 4: 'AREA', 5: 'AREA'}
 
 
+_T = [0.0]       # time the static values are read at (set by make_light)
+
+
 def _f(item, key, default):
-    v = item.props.get(key)
-    return float(v[0][0]) if v else default
+    return item.value(key, _T[0], default)
 
 
 def _vec(item, key, default):
-    v = item.props.get(key)
-    return tuple(float(x) for x in v[0][:3]) if v else default
+    return tuple(item.value(key, _T[0], default[k], k) for k in range(3))
+
+
+def _animate(idblock, item, frame_range, fps, setters):
+    """Keyframe light data properties whose LightWave values are animated."""
+    if not frame_range:
+        return
+    keys = [k for k, _ in setters if item.is_animated(k)]
+    if not keys:
+        return
+    for f in range(frame_range[0], frame_range[1] + 1):
+        t = f / fps
+        for key, fn in setters:
+            if key in keys:
+                prop = fn(t)
+                idblock.keyframe_insert(prop, frame=f)
 
 
 def _plugin(item, pclass):
@@ -51,7 +67,8 @@ def _block_param(body, block):
     return None
 
 
-def make_light(item, log=print):
+def make_light(item, log=print, t=0.0, frame_range=None, fps=30.0):
+    _T[0] = t
     ltype = int(_f(item, 'LightType', 1))
     handler, body = _plugin(item, 'LightHandler')
     if handler:
@@ -82,11 +99,23 @@ def make_light(item, log=print):
         except AttributeError:
             pass
 
+    def set_color(tt):
+        ld.color = tuple(item.value('LightColor', tt, 1.0, k) for k in range(3))
+        return 'color'
+
     if btype == 'SUN':
         ld.energy = inten
         ang = _block_param(body, 'Angle')
         if ang:
             ld.angle = ang
+
+        def set_energy(tt):
+            ld.energy = item.value('LightIntensity', tt, 1.0)
+            return 'energy'
+        _animate(ld, item, frame_range, fps, [('LightIntensity', set_energy),
+                                              ('LightColor', set_color)])
+        set_energy(t)
+        set_color(t)
         return ld
 
     size = _block_param(body, 'Size') or 0.0
@@ -102,9 +131,24 @@ def make_light(item, log=print):
         ld.spot_size = min(math.pi, 2 * cone)
         ld.spot_blend = max(0.0, min(1.0, edge / cone if cone else 0.0))
 
-    # Power 4*pi W so that, before falloff, the light delivers 1 W/m^2 per
-    # unit of node strength; the node tree then applies LightWave's falloff.
-    ld.energy = 4 * math.pi
+    # Power 4*pi*I W: before falloff the light delivers I W/m^2 (intensity
+    # lives in the power so it can be animated); the node tree then
+    # applies LightWave's falloff.
+    def set_energy(tt):
+        ld.energy = 4 * math.pi * item.value('LightIntensity', tt, 1.0)
+        return 'energy'
+
+    def set_cone(tt):
+        c = math.radians(item.value('LightConeAngle', tt, 30.0))
+        ld.spot_size = min(math.pi, 2 * c)
+        return 'spot_size'
+    anim = [('LightIntensity', set_energy), ('LightColor', set_color)]
+    if btype == 'SPOT':
+        anim.append(('LightConeAngle', set_cone))
+    _animate(ld, item, frame_range, fps, anim)
+    set_energy(t)
+    set_color(t)
+    inten = 1.0                 # already in the power
     falloff = int(_f(item, 'LightFalloffType', 3))
     rng = max(_f(item, 'LightRange', 1.0), 1e-6)
     ld['lw_falloff'] = falloff
@@ -150,7 +194,11 @@ def setup_world(scene, sc, resolver, log=print, linear_8bit=False):
     world = scene.world or bpy.data.worlds.new('World')
     scene.world = world
     bd = sc.settings.get('BackdropColor') or _find_any(sc, 'BackdropColor')
-    color = tuple(float(x) for x in bd[0][:3]) if bd else (0.0, 0.0, 0.0)
+    try:
+        color = tuple(float(x) for x in bd[0][:3]) if bd else (0.0, 0.0, 0.0)
+    except ValueError:              # animated backdrop: use black, report it
+        color = (0.0, 0.0, 0.0)
+        log('  animated backdrop colour not converted')
     if bpy.app.version < (5, 0, 0):          # always on from Blender 5
         world.use_nodes = True
     nt = world.node_tree

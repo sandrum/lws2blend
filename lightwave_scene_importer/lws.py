@@ -158,11 +158,33 @@ class Item:
         self.pivot_rot = (0.0, 0.0, 0.0)
         self.channels = {}          # channel index -> Envelope
         self.props = {}             # remaining keyword -> list of raw values
+        self.prop_envs = {}         # keyword -> [Envelope, ...] for '(envelope)' values
         self.owner = None           # bones: owning object id
 
     def channel_value(self, ch, time, default=0.0):
         env = self.channels.get(ch)
         return env.evaluate(time) if env else default
+
+    def value(self, key, time=0.0, default=0.0, index=0):
+        """A numeric property at a time: its envelope when animated
+        ('ZoomFactor (envelope)' followed by an Envelope block), else the
+        static value. Never raises on unexpected text."""
+        raw = self.props.get(key)
+        envs = self.prop_envs.get(key, [])
+        if not raw or index >= len(raw[0]):
+            return default
+        tokens = raw[0]
+        if tokens[index] == '(envelope)':
+            # the n-th '(envelope)' token uses the n-th Envelope block
+            k = tokens[:index].count('(envelope)')
+            return envs[k].evaluate(time) if k < len(envs) else default
+        try:
+            return float(tokens[index])
+        except ValueError:
+            return default
+
+    def is_animated(self, key):
+        return any(len(e.keys) > 1 for e in self.prop_envs.get(key, []))
 
     def local_motion(self, time):
         """(pos, hpb radians, scale) in LightWave space at the given time."""
@@ -194,6 +216,7 @@ class Scene:
         self.current_camera = 0
         self.cameras = []
         self.clips = []
+        self.prop_envs = {}
 
     def item(self, item_id):
         return self.by_id.get(item_id)
@@ -230,6 +253,7 @@ def read_lws(path):
     last_object = None
     obj_index = 0
     pending_channel = None
+    pending_prop = None             # (item or scene, keyword) awaiting Envelope blocks
     i = 2
     n = len(lines)
     while i < n:
@@ -244,6 +268,9 @@ def read_lws(path):
             env, i = _read_envelope(lines, i)
             if cur is not None and pending_channel is not None:
                 cur.channels[pending_channel] = env
+            elif pending_prop is not None:
+                owner, key = pending_prop
+                owner.prop_envs.setdefault(key, []).append(env)
             pending_channel = None
             continue
         if kw == '{':                       # some other block: skip balanced
@@ -336,12 +363,15 @@ def read_lws(path):
         if kw == 'Channel' and cur is not None:
             pending_channel = int(parts[1])
             continue
+        pending_prop = None
 
         # After an object's bones, LightWave resumes the object's own settings;
         # anything that is not a bone keyword belongs to the owning object.
         if cur is not None and cur.kind == 'bone' and not kw.startswith(_BONE_KEY_PREFIXES):
             cur = sc.by_id.get(cur.owner, cur)
         target = cur.props if cur is not None else sc.settings
+        if '(envelope)' in parts:
+            pending_prop = (cur if cur is not None else sc, kw)
         if cur is not None:
             if kw == 'ParentItem':
                 cur.parent = parts[1].lower()

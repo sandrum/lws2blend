@@ -37,13 +37,11 @@ def _conv(m):
 
 
 def _f(item, key, default):
-    v = item.props.get(key)
-    return float(v[0][0]) if v else default
+    return item.value(key, 0.0, default)
 
 
 def _vec(item, key, default=(0.0, 0.0, 0.0)):
-    v = item.props.get(key)
-    return tuple(float(x) for x in v[0][:3]) if v else default
+    return tuple(item.value(key, 0.0, default[k], k) for k in range(3))
 
 
 class BoneInfo:

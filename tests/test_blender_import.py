@@ -32,3 +32,94 @@ def test_legacy_scene_import(legacy_dir):
     mat = cube.data.materials[0]
     assert any(n.type == 'TEX_IMAGE' and n.image for n in mat.node_tree.nodes)
     assert [b.name for b in bpy.data.armatures[0].bones] == ['Spine']
+
+
+ANIMATED = """LWSC
+5
+
+FirstFrame 0
+LastFrame 10
+CurrentFrame 5
+FramesPerSecond 10
+
+AddNullObject 10000000 Holder
+ObjectMotion
+NumChannels 6
+Channel 0
+{ Envelope
+  1
+  Key 1 0 0 0 0 0 0 0 0
+  Behaviors 1 1
+}
+Channel 3
+{ Envelope
+  1
+  Key 0.5 0 0 0 0 0 0 0 0
+  Behaviors 1 1
+}
+PivotRotation 0 -40 0
+
+AddLight 20000000
+LightName Lamp
+LightMotion
+NumChannels 6
+LightColor (envelope) 0.5 0.25
+{ Envelope
+  2
+  Key 0 0 3 0 0 0 0 0 0
+  Key 1 1 3 0 0 0 0 0 0
+  Behaviors 1 1
+}
+LightIntensity (envelope)
+{ Envelope
+  2
+  Key 1 0 3 0 0 0 0 0 0
+  Key 3 1 3 0 0 0 0 0 0
+  Behaviors 1 1
+}
+LightType 2
+LightConeAngle 30
+LightFalloffType 0
+
+AddCamera 30000000
+CameraName Cam
+CameraMotion
+NumChannels 6
+ZoomFactor (envelope)
+{ Envelope
+  2
+  Key 2 0 3 0 0 0 0 0 0
+  Key 4 1 3 0 0 0 0 0 0
+  Behaviors 1 1
+}
+ApertureHeight 0.015
+FrameSize 640 480
+"""
+
+
+def test_animated_properties_and_pivot_rotation(tmp_path):
+    import math
+    from mathutils import Euler, Matrix
+    from lightwave_scene_importer import build_blender
+    p = tmp_path / 'anim.lws'
+    p.write_text(ANIMATED)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    build_blender.import_lws(str(p))
+    sc = bpy.context.scene
+    cam = bpy.data.objects['Cam'].data
+    lamp = bpy.data.objects['Lamp'].data
+    # zoom 2 -> 4 linearly over 1 s; lens = zoom * 15mm / 2
+    for f, zoom in ((0, 2.0), (5, 3.0), (10, 4.0)):
+        sc.frame_set(f)
+        assert abs(cam.lens - zoom * 7.5) < 1e-4
+        assert abs(lamp.energy - 4 * math.pi * (1 + 2 * f / 10)) < 1e-3
+        assert abs(lamp.color[0] - f / 10) < 1e-4 and abs(lamp.color[1] - 0.5) < 1e-6
+    # pivot rotation: world rotation = Rpivot @ R (LightWave T * Rp * R * S)
+    sc.frame_set(5)
+    bpy.context.view_layer.update()
+    holder = bpy.data.objects['Holder']
+    expect = (Euler((math.radians(40), 0, 0), 'YXZ').to_matrix()
+              @ Euler((0, 0, -0.5), 'YXZ').to_matrix())
+    got = holder.matrix_world.to_3x3()
+    assert max(abs(a - b) for ra, rb in zip(got, expect) for a, b in zip(ra, rb)) < 1e-5
+    assert tuple(round(v, 6) for v in holder.rotation_euler) == (0, 0, -0.5)

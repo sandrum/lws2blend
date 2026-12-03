@@ -124,7 +124,7 @@ lightwave_scene_importer/   the add-on
   lights.py                 lights, falloff, environment
 tests/                      pytest suite
   fixtures/make_legacy.py   generates a LightWave 6-style scene and LWO2 object
-dev/                        verification tools
+dev/                        verification tools and the library survey
 tools/build_addon.py        builds dist/lightwave_scene_importer-<version>.zip
 ```
 
@@ -143,6 +143,17 @@ renders cover the pixel, red where only LightWave does, blue where only
 Blender does. For beauty renders on low-memory machines,
 `dev/make_proxies.py` writes downscaled texture copies that
 `dev/render_beauty.py --proxies` can swap in.
+
+### Surveying a LightWave library
+
+`dev/survey_library.py` reports which LightWave features a folder of scenes
+and objects actually uses (plugins, animated settings, IK, polygon and vertex
+map types, surface nodes, texture layers…), with file counts and examples.
+It only reads files and needs nothing beyond the Python standard library:
+
+```bash
+python dev/survey_library.py "D:/path/to/LightWave content" -o survey.json
+```
 
 ## License
 

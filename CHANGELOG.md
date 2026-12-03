@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.2 — 2026-12-03
+- Animated item settings: values written as `(envelope)` (camera zoom, focal
+  distance, f-stop; light intensity, colour, cone angle; object dissolve)
+  are read as curves and keyframed in Blender instead of breaking the import.
+  Mixed values such as `LightColor (envelope) 0.5 0.25` keep their static
+  channels.
+- Pivot rotation is applied (LightWave T · Rpivot · R · S, degrees) via
+  Blender's delta rotation, so rotation channels keep LightWave's values.
+- Light intensity now lives in the light's power, so it can be animated.
+- `dev/survey_library.py`: report which LightWave features a library uses.
+
 ## 0.2.1 — 2026-12-02
 - Global illumination: LightWave radiosity, diffuse bounces and reflection /
   refraction limits map to Cycles light paths; render engine set to Cycles.

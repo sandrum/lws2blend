@@ -296,6 +296,13 @@ class MeshCache:
 def _apply_motion(bobj, item, frame_range, fps):
     """Set the pose at the current frame and bake LW envelopes to keys."""
     bobj.rotation_mode = 'YXZ'
+    # LightWave pivot rotation (degrees): rotation channels are measured
+    # relative to it, i.e. T * Rpivot * R * S. Blender's delta rotation is
+    # applied after the regular rotation in exactly that order, so the
+    # rotation channels keep LightWave's values.
+    ph, pp, pb = (math.radians(a) for a in item.pivot_rot)
+    if ph or pp or pb:
+        bobj.delta_rotation_euler = (-pp, -pb, -ph)
 
     def setv(t):
         (x, y, z), (h, p, b), (sx, sy, sz) = item.local_motion(t)
@@ -363,7 +370,9 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
         frame = cur_frame
 
     # animation range = span of all keys in the scene
-    kt = [k.time for it in sc.items for e in it.channels.values() for k in e.keys]
+    kt = [k.time for it in sc.items
+          for e in list(it.channels.values()) + [x for v in it.prop_envs.values() for x in v]
+          for k in e.keys]
     frame_range = None
     if bake_animation and kt:
         frame_range = (int(math.floor(min(kt) * fps + 1e-6)),
@@ -409,10 +418,11 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
             cam = bpy.data.cameras.new(it.name or 'Camera')
             ob = bpy.data.objects.new(it.name or 'Camera', cam)
             coll.objects.link(ob)
-            _setup_camera(cam, it)
+            _setup_camera(cam, it, frame / fps, frame_range, fps)
         elif it.kind == 'light':
             if import_lights:
-                ob = bpy.data.objects.new(it.name or 'Light', make_light(it, log=_log))
+                ob = bpy.data.objects.new(it.name or 'Light', make_light(
+                    it, log=_log, t=frame / fps, frame_range=frame_range, fps=fps))
             else:
                 ob = bpy.data.objects.new(it.name or 'Light', None)
                 ob.empty_display_type = 'SINGLE_ARROW'
@@ -474,12 +484,10 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
         if it.props.get('UnseenByRays', [['0']])[0][0] == '1':
             for t in targets:
                 t.visible_glossy = t.visible_transmission = t.visible_diffuse = False
-        dis = it.props.get('ObjectDissolve')
-        if dis and dis[0] and dis[0][0] not in ('(envelope)',):
-            try:
-                d = float(dis[0][0])
-            except ValueError:
-                d = 0.0
+        if 'ObjectDissolve' in it.props:
+            d = it.value('ObjectDissolve', frame / fps, 0.0)
+            if it.is_animated('ObjectDissolve'):
+                _log(f'  {ob.name}: animated dissolve not converted (value at frame {frame} used)')
             if d >= 1.0:
                 for t in targets:
                     t.hide_render = True
@@ -535,14 +543,13 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
     if cams:
         scene.camera = cams[min(sc.current_camera, len(cams) - 1)]
         cam_item = sc.cameras[min(sc.current_camera, len(sc.cameras) - 1)]
-        fs = cam_item.props.get('FrameSize')
-        if fs:
-            scene.render.resolution_x, scene.render.resolution_y = int(fs[0][0]), int(fs[0][1])
+        if 'FrameSize' in cam_item.props:
+            scene.render.resolution_x = int(cam_item.value('FrameSize', 0, 640, 0))
+            scene.render.resolution_y = int(cam_item.value('FrameSize', 0, 480, 1))
             scene.render.resolution_percentage = 100
-        pa = cam_item.props.get('PixelAspect')
-        if pa:
+        if 'PixelAspect' in cam_item.props:
             scene.render.pixel_aspect_x = 1.0
-            scene.render.pixel_aspect_y = 1.0 / max(float(pa[0][0]), 1e-6)
+            scene.render.pixel_aspect_y = 1.0 / max(cam_item.value('PixelAspect', 0, 1.0), 1e-6)
 
     if match_color:
         out_cs = (sc.settings.get('ColorSpaceOutput') or _find_prop(sc, 'ColorSpaceOutput')
@@ -581,27 +588,40 @@ def _find_prop(sc, key):
     return None
 
 
-def _setup_camera(cam, it):
-    zf = float(it.props.get('ZoomFactor', [[3.2]])[0][0])
-    ah = float(it.props.get('ApertureHeight', [[0.015]])[0][0]) * 1000.0  # mm
-    fs = it.props.get('FrameSize', [[640, 480]])[0]
-    w, h = float(fs[0]), float(fs[1])
+def _setup_camera(cam, it, t=0.0, frame_range=None, fps=30.0):
+    ah = it.value('ApertureHeight', t, 0.015) * 1000.0          # mm
+    w = it.value('FrameSize', t, 640, 0)
+    h = it.value('FrameSize', t, 480, 1) or 1
     # LightWave: tan(vertical_fov / 2) = 1 / zoom_factor, with the film
     # aperture height as the vertical film size.
     cam.sensor_fit = 'VERTICAL'
     cam.sensor_height = ah
     cam.sensor_width = ah * w / h
-    cam.lens = zf * ah / 2.0
     cam.clip_start = 0.01
     cam.clip_end = 100000.0
-    cam['lw_zoom_factor'] = zf
-    if it.props.get('DepthOfField', [['0']])[0][0] == '1':
-        cam.dof.use_dof = True
-        cam.dof.focus_distance = float(it.props.get('FocalDistance', [[10]])[0][0])
-        cam.dof.aperture_fstop = float(it.props.get('LensFStop', [[2.8]])[0][0])
-        cam.dof.aperture_blades = int(it.props.get('DiaphragmSides', [[0]])[0][0])
-        cam.dof.aperture_rotation = math.radians(
-            float(it.props.get('DiaphragmRotation', [[0]])[0][0]))
+    dof = it.value('DepthOfField', t, 0) != 0
+    cam.dof.use_dof = dof
+    cam.dof.aperture_blades = int(it.value('DiaphragmSides', t, 0))
+    cam.dof.aperture_rotation = math.radians(it.value('DiaphragmRotation', t, 0))
+
+    def at(tt):
+        cam.lens = it.value('ZoomFactor', tt, 3.2) * ah / 2.0
+        if dof:
+            cam.dof.focus_distance = it.value('FocalDistance', tt, 10.0)
+            cam.dof.aperture_fstop = it.value('LensFStop', tt, 2.8)
+
+    animated = [k for k in ('ZoomFactor', 'FocalDistance', 'LensFStop') if it.is_animated(k)]
+    if animated and frame_range:
+        for f in range(frame_range[0], frame_range[1] + 1):
+            at(f / fps)
+            if 'ZoomFactor' in animated:
+                cam.keyframe_insert('lens', frame=f)
+            if dof and 'FocalDistance' in animated:
+                cam.dof.keyframe_insert('focus_distance', frame=f)
+            if dof and 'LensFStop' in animated:
+                cam.dof.keyframe_insert('aperture_fstop', frame=f)
+    at(t)
+    cam['lw_zoom_factor'] = it.value('ZoomFactor', t, 3.2)
 
 
 _CAM_FIX = Matrix.Rotation(math.pi / 2, 4, 'X')   # Blender cam looks -Z; LW looks +Z
@@ -610,7 +630,10 @@ _CAM_FIX = Matrix.Rotation(math.pi / 2, 4, 'X')   # Blender cam looks -Z; LW loo
 def _lw_matrix(item, t):
     (x, y, z), (h, p, b), (sx, sy, sz) = item.local_motion(t)
     rot = Euler((-p, -b, -h), 'YXZ').to_matrix().to_4x4()
-    return Matrix.Translation((x, z, y)) @ rot @ Matrix.Diagonal((sx, sz, sy, 1.0))
+    ph, pp, pb = (math.radians(a) for a in item.pivot_rot)
+    prot = Euler((-pp, -pb, -ph), 'YXZ').to_matrix().to_4x4()
+    return (Matrix.Translation((x, z, y)) @ prot @ rot
+            @ Matrix.Diagonal((sx, sz, sy, 1.0)))
 
 
 def _camera_motion(ob, item, frame_range, fps):
