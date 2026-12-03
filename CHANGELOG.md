@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- Ambient light: `AmbientColor` × `AmbientIntensity` is added to every
+  surface as a flat emission term (surface colour × ambient), the way
+  LightWave lights unshadowed areas. Older scenes that relied on ambient no
+  longer render nearly black.
+- Tested on a 2004 LWSC 3 scene (Freedom Gundam, 85 layers of one LWO2
+  object, 53 nulls, object IK): imports without errors.
+
 ## 0.2.2 — 2026-12-03
 - Animated item settings: values written as `(envelope)` (camera zoom, focal
   distance, f-stop; light intensity, colour, cone angle; object dissolve)

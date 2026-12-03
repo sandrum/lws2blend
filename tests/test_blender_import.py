@@ -123,3 +123,28 @@ def test_animated_properties_and_pivot_rotation(tmp_path):
     got = holder.matrix_world.to_3x3()
     assert max(abs(a - b) for ra, rb in zip(got, expect) for a, b in zip(ra, rb)) < 1e-5
     assert tuple(round(v, 6) for v in holder.rotation_euler) == (0, 0, -0.5)
+
+
+def test_ambient_light_adds_flat_surface_term(legacy_dir, tmp_path):
+    from lightwave_scene_importer import build_blender
+    src = (legacy_dir / 'Scenes' / 'old.lws').read_text()
+    scenes = legacy_dir / 'Scenes'
+    amb = scenes / 'ambient.lws'
+    amb.write_text(src.rstrip('\n') + '\nAmbientColor 1 0.5 1\nAmbientIntensity 0.2\n')
+    try:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        build_blender.import_lws(str(amb))
+    finally:
+        amb.unlink()
+    emits = [n for m in bpy.data.materials if m.node_tree
+             for n in m.node_tree.nodes if n.label == 'LW ambient']
+    assert emits
+    nt = emits[0].id_data
+    out = next(n for n in nt.nodes if n.bl_idname == 'ShaderNodeOutputMaterial')
+    assert out.inputs['Surface'].links[0].from_node.bl_idname == 'ShaderNodeAddShader'
+    bsdf = next(n for n in nt.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled')
+    if not bsdf.inputs['Base Color'].links:
+        base = bsdf.inputs['Base Color'].default_value
+        got = emits[0].inputs['Color'].default_value
+        assert abs(got[0] - base[0] * 0.2) < 1e-5 and abs(got[1] - base[1] * 0.1) < 1e-5
+    assert build_blender._ambient_light(build_blender.read_lws(str(legacy_dir / 'Scenes' / 'old.lws'))) is None

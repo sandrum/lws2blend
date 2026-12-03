@@ -89,6 +89,9 @@ Tips:
   maps to light-path bounce limits (radiosity off → no diffuse bounces). Image
   World images face LightWave's +Z at heading 0 and follow the scene's 8-bit
   colour-space setting.
+- **Ambient light:** LightWave's ambient colour × intensity lights every
+  surface evenly, with no shadows. Each material gets an emission term of
+  surface colour × ambient on top of its shading, which gives the same result.
 
 ## Limitations
 

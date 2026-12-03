@@ -226,8 +226,10 @@ def _scan_surf3(d, feats, counts):
     else:
         feats.add('surface classic (LWO3)')
     # classic texture layers in LWO3 are FORM BLOK { FORM IMAP|PROC|GRAD|SHDR ... }
+    nods = d.find(b'NODS')
     for m in re.finditer(rb'FORM.{4}BLOK.{0,16}?FORM.{4}(PROC|GRAD|SHDR|IMAP)', d, re.S):
-        feats.add(f'texture layer {m.group(1).decode()} (LWO3)')
+        where = 'inside a node' if 0 <= nods < m.start() else 'classic surface'
+        feats.add(f'texture layer {m.group(1).decode()} ({where}, LWO3)')
 
 
 def _scan_surf2(d, feats, counts):

@@ -354,8 +354,11 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
     resolver = ContentResolver(content_dir)
     cs8 = (sc.settings.get('ColorSpace8BitFiles') or _find_prop(sc, 'ColorSpace8BitFiles')
            or [['"sRGB"']])[0][0].strip('"')
+    ambient = _ambient_light(sc) if import_lights else None
+    if ambient:
+        _log(f'  ambient light {tuple(round(a, 3) for a in ambient)} added to surfaces')
     matb = MaterialBuilder(resolver, linear_8bit=(cs8.lower() == 'linear') and match_color,
-                           log=_log) if build_materials else None
+                           log=_log, ambient=ambient) if build_materials else None
     cache = MeshCache(resolver, matb)
     fps = sc.fps
     scene = bpy.context.scene
@@ -579,6 +582,24 @@ def guess_content_dir(lws_path, sc):
         if parent == d:
             return start
         d = parent
+
+
+def _ambient_light(sc):
+    """AmbientColor * AmbientIntensity at the scene start, or None."""
+    def first(key, n, default):
+        v = sc.settings.get(key) or _find_prop(sc, key)
+        try:
+            vals = [float(x) for x in v[0][:n]]
+            return vals if len(vals) == n else default
+        except (TypeError, ValueError, IndexError):
+            return default
+    inten = first('AmbientIntensity', 1, [0.0])[0]
+    col = first('AmbientColor', 3, [1.0, 1.0, 1.0])
+    if inten <= 0:
+        return None
+    if col and max(col) > 1.0:                  # LW 5 style 0-255 colours
+        col = [c / 255.0 for c in col]
+    return tuple(c * inten for c in col)
 
 
 def _find_prop(sc, key):

@@ -380,9 +380,12 @@ _PRINCIPLED = {
 
 
 class MaterialBuilder:
-    def __init__(self, resolver, linear_8bit=True, log=print):
+    def __init__(self, resolver, linear_8bit=True, log=print, ambient=None):
         self.resolver = resolver
         self.linear_8bit = linear_8bit
+        # LightWave ambient light (colour * intensity): a flat, unshadowed
+        # term added to every diffuse surface.
+        self.ambient = ambient if ambient and max(ambient) > 0 else None
         self.log = log
         self.images = {}
         self.unsupported = set()
@@ -420,11 +423,43 @@ class MaterialBuilder:
             nt.links.new(bsdf.outputs[0], out.inputs['Surface'])
             return
         mat.use_backface_culling = False
-        if surf.nodes:
-            ok = self._build_nodes(nt, out, surf, obj_dir)
-            if ok:
-                return
-        self._build_legacy(nt, out, surf, obj_dir)
+        if not (surf.nodes and self._build_nodes(nt, out, surf, obj_dir)):
+            self._build_legacy(nt, out, surf, obj_dir)
+        if self.ambient:
+            self._add_ambient(nt, out)
+
+    def _add_ambient(self, nt, out):
+        """Surface colour (already scaled by diffuse) times the ambient
+        light, emitted on top of the shaded result, as LightWave adds it."""
+        if not out.inputs['Surface'].links:
+            return
+        shaded = out.inputs['Surface'].links[0].from_socket
+        bsdf = shaded.node if shaded.node.bl_idname == 'ShaderNodeBsdfPrincipled' else next(
+            (n for n in nt.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'), None)
+        if bsdf is None:
+            return
+        amb = self.ambient
+        emit = nt.nodes.new('ShaderNodeEmission')
+        emit.label = 'LW ambient'
+        emit.location = (out.location[0] - 200, out.location[1] - 250)
+        base = bsdf.inputs['Base Color']
+        if base.links:
+            mul = nt.nodes.new('ShaderNodeMix')
+            mul.data_type = 'RGBA'
+            mul.blend_type = 'MULTIPLY'
+            mul.inputs['Factor'].default_value = 1.0
+            mul.location = (emit.location[0] - 200, emit.location[1])
+            nt.links.new(base.links[0].from_socket, mul.inputs['A'])
+            mul.inputs['B'].default_value = (amb[0], amb[1], amb[2], 1)
+            nt.links.new(mul.outputs['Result'], emit.inputs['Color'])
+        else:
+            c = base.default_value
+            emit.inputs['Color'].default_value = (c[0] * amb[0], c[1] * amb[1], c[2] * amb[2], 1)
+        add = nt.nodes.new('ShaderNodeAddShader')
+        add.location = (out.location[0] - 100, out.location[1] - 100)
+        nt.links.new(shaded, add.inputs[0])
+        nt.links.new(emit.outputs[0], add.inputs[1])
+        nt.links.new(add.outputs[0], out.inputs['Surface'])
 
     def _build_nodes(self, nt, out, surf, obj_dir):
         # which node feeds Surface.Material?
