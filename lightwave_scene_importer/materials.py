@@ -13,7 +13,10 @@ import math
 import os
 import struct
 
-import bpy
+try:
+    import bpy
+except ImportError:     # surfaces can be read without Blender (tools/check_scene.py)
+    bpy = None
 
 # ------------------------------------------------------------------ IFF tree
 

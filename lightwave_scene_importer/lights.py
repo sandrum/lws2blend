@@ -15,6 +15,8 @@ import os
 
 import bpy
 
+from .content import still_path
+
 LIGHT_TYPES = {0: 'SUN', 1: 'POINT', 2: 'SPOT', 3: 'AREA', 4: 'AREA', 5: 'AREA'}
 
 
@@ -211,10 +213,7 @@ def setup_world(scene, sc, resolver, log=print, linear_8bit=False):
         if pclass != 'EnvironmentHandler' or (pclass, pname) in disabled:
             continue
         if pname == 'LW_ImageWorld':
-            path = None
-            for k, ln in enumerate(body):
-                if ln.startswith('{ Still') and k + 1 < len(body):
-                    path = body[k + 1].strip('"')
+            path = still_path(body)
             vals = []
             for ln in body:
                 try:

@@ -72,6 +72,64 @@ Tips:
 - Heavy scenes are heavy in Blender too. If memory is tight, lower the render
   subdivision cap or set *Simplify* in Blender's render settings.
 
+## Files a scene needs
+
+A `.lws` file holds no geometry or images itself. It refers to its objects
+(`.lwo`), and each object refers to the images its surfaces use. To convert
+a scene fully, all of them must be on disk:
+
+| File | Referenced by | Needed for |
+|---|---|---|
+| Scene (`.lws`) | – | hierarchy, animation, lights, cameras, settings |
+| Objects (`.lwo`) | the scene | geometry, surfaces, bones' weights, morphs |
+| Images (`.png`, `.jpg`, `.tga`, `.exr`, `.hdr`…) | objects' surfaces, and the scene's Image World | textures and the environment |
+
+LightWave stores these paths relative to the **content directory**, so keep
+the folder structure the scene was saved with (typically `Scenes/`,
+`Objects/` and `Images/` under one content folder). The importer looks for
+each file:
+
+1. at its stored path under the content directory (detected from the scene's
+   location, or set with *Content Directory*);
+2. at its absolute path, if LightWave stored one;
+3. by file name anywhere under the content directory, so moved files and
+   textures shared between projects still resolve.
+
+If an object is still missing or can't be read, the import carries on: the
+item becomes a placeholder empty (children, targets and IK keep working) and
+Blender shows a warning listing the files. A missing image is reported in
+the console (`missing image: …`) and its texture is left empty: node
+surfaces keep an Image Texture node with no image, classic texture layers
+are skipped.
+
+### Checking a scene before importing
+
+`tools/check_scene.py` lists every object and image a scene needs and
+whether each one is found and readable, using the same search as the
+importer. It runs without Blender (Python 3.11+ and numpy):
+
+```bash
+python tools/check_scene.py Scenes/robot.lws
+python tools/check_scene.py "D:/LightWave content"        # every scene under the folder
+python tools/check_scene.py robot.lws --content-dir "D:/LightWave content" -v
+```
+
+```
+Scenes/robot.lws
+  content directory: D:/LightWave content (detected)
+  objects: 12 needed, 11 ok, 1 with problems
+    MISSING    Objects/Robot/Arm_L.lwo
+  images: 31 needed, 30 ok, 1 with problems
+    MISSING    Images/Robot/metal_rough.png  (used by Objects/Robot/Body.lwo)
+  note: images of the 1 object(s) with problems could not be checked
+
+0 of 1 scene(s) complete
+```
+
+`-v` also lists the files that are fine, and where any moved file was found.
+The exit status is 0 when every scene is complete and 1 otherwise, so it can
+be used in scripts.
+
 ## How the conversion works
 
 - **Axes:** LightWave is Y-up and left-handed, Blender is Z-up and
@@ -135,14 +193,17 @@ lightwave_scene_importer/   the add-on
   __init__.py               import operator and options
   lws.py                    scene reader and LightWave envelope evaluator
   lwo3.py                   LWO2/LWO3 object reader
+  content.py                finds the content directory, objects and images
   build_blender.py          builds the Blender scene (axes, pivots, hierarchy, motion)
   bones.py                  armatures, LightWave bone weights, IK
+  ik.py                     object IK solver (Solve Object IK)
   materials.py              surface node graphs and classic surfaces → shaders
   lights.py                 lights, falloff, environment
 tests/                      pytest suite
   fixtures/make_legacy.py   generates a LightWave 6-style scene and LWO2 object
 dev/                        verification tools and the library survey
-tools/build_addon.py        builds dist/lightwave_scene_importer-<version>.zip
+tools/build_addon.py        checks the manifest, builds dist/lightwave_scene_importer-<version>.zip
+tools/check_scene.py        lists the objects and images scenes need, and which are missing
 ```
 
 ### Checking an import against LightWave

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+- `tools/check_scene.py`: lists every object and image a scene (or every
+  scene under a folder) needs, and which are missing or unreadable, using
+  the importer's own file search. No Blender needed; exit status 1 when
+  anything is missing.
+- README: "Files a scene needs" section (what must accompany a `.lws`, how
+  files are found, what happens when one is missing).
+- Content directory and file search moved to `content.py` (no Blender
+  needed), so its tests now run in CI.
+
 ## 0.2.3 — 2026-12-03
 - Fix: the manifest tagline was longer than Blender's 64-character limit,
   so Blender refused to install the zip as an extension.

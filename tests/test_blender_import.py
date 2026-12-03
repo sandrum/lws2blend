@@ -189,24 +189,6 @@ def test_object_ik_reaches_goal_within_limits():
     assert miss < 1e-3
 
 
-def test_content_dir_ignores_absolute_object_paths(tmp_path):
-    """A scene mixing content-relative and absolute object paths still finds
-    its content directory (LightWave writes absolute paths for objects
-    loaded from outside it)."""
-    from lightwave_scene_importer.build_blender import guess_content_dir
-    from lightwave_scene_importer.lws import Scene, Item
-    (tmp_path / 'Objects').mkdir()
-    (tmp_path / 'Objects' / 'a.lwo').write_bytes(b'')
-    (tmp_path / 'Scenes').mkdir()
-    sc = Scene()
-    for iid, path in (('10000000', 'Objects/a.lwo'),
-                      ('10000001', 'D:Elsewhere/Objects/b.lwo')):
-        it = Item('object', iid)
-        it.path = path
-        sc.items.append(it)
-    assert guess_content_dir(str(tmp_path / 'Scenes' / 'x.lws'), sc) == str(tmp_path)
-
-
 def test_missing_and_unreadable_objects_become_placeholders(legacy_dir):
     """A missing or corrupt .lwo doesn't stop the import: its items become
     empties so children, the camera target and the rest still come through."""
@@ -236,20 +218,3 @@ def test_missing_and_unreadable_objects_become_placeholders(legacy_dir):
     assert gone.parent == ob['Rig']
     assert ob['Cam'].constraints[0].target == ob['Rig']
     assert not bpy.data.armatures
-
-
-def test_content_dir_found_despite_missing_objects(tmp_path):
-    from lightwave_scene_importer.build_blender import guess_content_dir
-    from lightwave_scene_importer.lws import Scene, Item
-    (tmp_path / 'Objects').mkdir()
-    (tmp_path / 'Objects' / 'a.lwo').write_bytes(b'')
-    (tmp_path / 'Scenes').mkdir()
-    sc = Scene()
-    for iid, path in (('10000000', 'Objects/a.lwo'), ('10000001', 'Objects/gone.lwo')):
-        it = Item('object', iid)
-        it.path = path
-        sc.items.append(it)
-    assert guess_content_dir(str(tmp_path / 'Scenes' / 'x.lws'), sc) == str(tmp_path)
-    # nothing resolves anywhere: fall back to the scene's folder
-    sc.items[0].path = 'Objects/also_gone.lwo'
-    assert guess_content_dir(str(tmp_path / 'Scenes' / 'x.lws'), sc) == str(tmp_path / 'Scenes')
