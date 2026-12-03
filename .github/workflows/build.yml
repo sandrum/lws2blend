@@ -1,0 +1,79 @@
+name: Build add-on
+
+# Every push and pull request: run the tests, then build the add-on zip.
+# Pushes to main only: once tests and build pass, publish the zip as the
+# release v<version> (version from blender_manifest.toml). A version that
+# already has a release is skipped, so bump the version to release again.
+#
+# Blender isn't installed here: the tests that need it skip themselves.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pytest numpy pillow
+      - run: python -m pytest -q
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      name: ${{ steps.build.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check manifest and build zip
+        id: build
+        run: |
+          zip=$(python tools/build_addon.py)
+          echo "name=$(basename "$zip" .zip)" >> "$GITHUB_OUTPUT"
+          echo "version=$(python -c 'import sys; sys.path.insert(0, "tools"); import build_addon; print(build_addon.version())')" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v${{ needs.build.outputs.version }}
+    steps:
+      - name: Skip if this version is already released
+        id: exists
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $TAG already exists; bump the version in blender_manifest.toml to publish a new one."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.exists.outputs.skip != 'true'
+        with:
+          name: ${{ needs.build.outputs.name }}
+          path: dist
+      - name: Publish release
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          gh release create "$TAG" dist/*.zip --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$TAG" --generate-notes

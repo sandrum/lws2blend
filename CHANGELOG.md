@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 — 2026-12-03
+- Fix: the manifest tagline was longer than Blender's 64-character limit,
+  so Blender refused to install the zip as an extension.
+- CI: GitHub Action runs the tests and builds the zip on every push and
+  pull request; on `main`, once both pass, it publishes the zip as release
+  `v<version>` unless that version is already released.
+- `tools/build_addon.py` checks the manifest against Blender's limits and
+  that `bl_info`, `pyproject.toml` and the manifest agree on the version
+  (`--check` to check without building).
 - Fix: Bezier 2D keys (graph editor "Bezier" with time handles) are
   evaluated with their handles, as in the LightWave SDK, instead of as a
   plain ease. TCB/Hermite spans next to them use the handle's slope.
