@@ -55,6 +55,10 @@ class Envelope:
                 kp = self.keys[i - 1]
                 out *= (k1.time - k0.time) / (k1.time - kp.time)
             return out
+        if k0.shape == SHAPE_BEZ2:
+            # slope of the outgoing handle (p3 = time, p4 = value offset)
+            out = k0.p4 * (k1.time - k0.time)
+            return out / k0.bias if abs(k0.bias) > 1e-5 else out * 1e5
         return 0.0
 
     def _incoming(self, i):
@@ -81,7 +85,32 @@ class Envelope:
                 kn = self.keys[i + 1]
                 inc *= (k1.time - k0.time) / (kn.time - k0.time)
             return inc
+        if k1.shape == SHAPE_BEZ2:
+            # slope of the incoming handle (p1 = time, p2 = value offset)
+            inc = k1.continuity * (k1.time - k0.time)
+            return inc / k1.tension if abs(k1.tension) > 1e-5 else inc * 1e5
         return 0.0
+
+    @staticmethod
+    def _bez2(k0, k1, time):
+        """A 2D Bezier span: the handles move in time as well as value, so
+        find the curve parameter whose time is `time`, then its value."""
+        if k0.shape == SHAPE_BEZ2:
+            x1, y1 = k0.time + k0.bias, k0.value + k0.p4
+        else:   # the SDK's stand-in handle for a non-BEZ2 key0
+            x1, y1 = k0.time + (k1.time - k0.time) / 3.0, k0.value + k0.continuity / 3.0
+        x2, y2 = k1.time + k1.tension, k1.value + k1.continuity
+        lo, hi = 0.0, 1.0
+        for _ in range(64):                     # bisection, as the SDK does
+            u = (lo + hi) * 0.5
+            v = _bezier(k0.time, x1, x2, k1.time, u)
+            if abs(time - v) <= 1e-4:
+                break
+            if v > time:
+                hi = u
+            else:
+                lo = u
+        return _bezier(k0.value, y1, y2, k1.value, u)
 
     def _wrap(self, time, behavior):
         """Map a time outside the keys back into them for the repeat (2),
@@ -142,6 +171,8 @@ class Envelope:
             return k0.value + offset
         if shape == SHAPE_LINE:
             return k0.value + t * (k1.value - k0.value) + offset
+        if shape == SHAPE_BEZ2:
+            return self._bez2(k0, k1, time) + offset
         out = self._outgoing(i - 1)
         inc = self._incoming(i)
         t2 = t * t
@@ -151,6 +182,11 @@ class Envelope:
         h4 = t3 - t2
         h3 = h4 - t2 + t
         return h1 * k0.value + h2 * k1.value + h3 * out + h4 * inc + offset
+
+
+def _bezier(x0, x1, x2, x3, t):
+    s = 1.0 - t
+    return s * s * s * x0 + 3 * s * s * t * x1 + 3 * s * t * t * x2 + t * t * t * x3
 
 
 # ---------------------------------------------------------------- items

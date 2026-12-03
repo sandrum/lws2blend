@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Fix: Bezier 2D keys (graph editor "Bezier" with time handles) are
+  evaluated with their handles, as in the LightWave SDK, instead of as a
+  plain ease. TCB/Hermite spans next to them use the handle's slope.
 - Fix: envelopes with the Oscillate pre/post behaviour now play backwards
   on every other cycle instead of repeating.
 - Missing or unreadable object files no longer stop the import: their items

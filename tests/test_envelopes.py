@@ -72,3 +72,28 @@ def test_repeat_and_offset_pre_behaviour():
     e = env([(0, 0, 3), (1, 1, 3)], pre=4)
     assert abs(e.evaluate(-0.75) - -0.75) < 1e-9
     assert abs(e.evaluate(-1.0) - -1.0) < 1e-9
+
+
+# Bezier 2D keys (shape 5): p1/p2 = incoming handle (time, value offset),
+# p3/p4 = outgoing handle (time, value offset).
+
+def test_bez2_value_handles():
+    # time handles at the thirds keep time linear in the curve parameter,
+    # so the value is the plain cubic of 0, 5, 15, 10 at u = t
+    e = env([(0, 0, 5, 0, 0, 1 / 3, 5), (10, 1, 5, -1 / 3, 5, 0, 0)])
+    assert abs(e.evaluate(0.5) - 8.75) < 1e-9
+    assert e.evaluate(0) == 0 and e.evaluate(1) == 10
+
+
+def test_bez2_time_handles():
+    # value handles at the thirds make the value 10*u; short time handles
+    # (0.1) put u = 0.25 at time 0.184375
+    e = env([(0, 0, 5, 0, 0, 0.1, 10 / 3), (10, 1, 5, -0.1, -10 / 3, 0, 0)])
+    assert abs(e.evaluate(0.184375) - 2.5) < 1e-2
+    assert abs(e.evaluate(0.5) - 5.0) < 1e-2
+
+
+def test_bez2_key_tangent_into_tcb_span():
+    # a TCB span leaving a BEZ2 key uses the handle's slope (1 / 0.25 = 4)
+    e = env([(0, 0, 5, 0, 0, 0.25, 1), (0, 1, 0)])
+    assert abs(e.evaluate(0.5) - 0.5) < 1e-9
