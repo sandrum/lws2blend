@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1 — 2026-12-02
+- Global illumination: LightWave radiosity, diffuse bounces and reflection /
+  refraction limits map to Cycles light paths; render engine set to Cycles.
+- Image World: the image follows the scene's 8-bit colour space (linear in
+  LightWave scenes set that way), and its orientation now matches
+  LightWave's (verified against a LightWave render: overall brightness
+  within 1%, per-pixel error halved).
+
 ## 0.2.0 — 2026-12-02
 - Bones: armatures with LightWave falloff weights (inverse distance^n,
   limited bones, strength, weight maps); IK goals/anchors as IK constraints.

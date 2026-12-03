@@ -25,7 +25,7 @@ from .lwo3 import read_lwo
 from .lws import read_lws, item_ref
 from .bones import build_armature
 from .materials import MaterialBuilder, read_surfaces
-from .lights import make_light, setup_world
+from .lights import make_light, setup_world, setup_render
 
 
 def lw_to_bl(v):
@@ -527,7 +527,9 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
         if ob.animation_data is None or ob.animation_data.action is None:
             setv(frame / fps)
     if import_lights:
-        setup_world(scene, sc, resolver, log=_log)
+        setup_world(scene, sc, resolver, log=_log,
+                    linear_8bit=bool(matb and matb.linear_8bit))
+        setup_render(scene, sc, log=_log)
 
     cams = [bl_of[c.id] for c in sc.cameras if c.id in bl_of]
     if cams:

@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "lightwave_scene_importer"
-version = "0.2.0"
+version = "0.2.1"
 name = "LightWave Scene Importer (.lws)"
 tagline = "Import LightWave scenes with layered objects, hierarchy and cameras"
 maintainer = "Ivan Sanchez"

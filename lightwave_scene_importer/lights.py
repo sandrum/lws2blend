@@ -146,7 +146,7 @@ def make_light(item, log=print):
     return ld
 
 
-def setup_world(scene, sc, resolver, log=print):
+def setup_world(scene, sc, resolver, log=print, linear_8bit=False):
     world = scene.world or bpy.data.worlds.new('World')
     scene.world = world
     bd = sc.settings.get('BackdropColor') or _find_any(sc, 'BackdropColor')
@@ -183,9 +183,15 @@ def setup_world(scene, sc, resolver, log=print):
                 continue
             env = nt.nodes.new('ShaderNodeTexEnvironment')
             env.image = bpy.data.images.load(full, check_existing=True)
+            if linear_8bit and env.image.depth <= 32:
+                # LightWave reads 8-bit images as linear in this scene
+                env.image.colorspace_settings.name = 'Non-Color'
             mp = nt.nodes.new('ShaderNodeMapping')
             tc = nt.nodes.new('ShaderNodeTexCoord')
-            mp.inputs['Rotation'].default_value = (pitch, 0.0, -heading)
+            # LightWave's image centre faces +Z (Blender +Y); Blender's
+            # equirect centre faces -X, hence the extra quarter turn.
+            # Verified against a LightWave render.
+            mp.inputs['Rotation'].default_value = (pitch, 0.0, math.pi / 2 + heading)
             nt.links.new(tc.outputs['Generated'], mp.inputs['Vector'])
             nt.links.new(mp.outputs['Vector'], env.inputs['Vector'])
             nt.links.new(env.outputs['Color'], bg.inputs['Color'])
@@ -193,6 +199,31 @@ def setup_world(scene, sc, resolver, log=print):
             log(f'  Image World: {os.path.basename(full)}')
         elif pname == 'SkyTracer2':
             log('  SkyTracer2 sky is not converted (procedural); using backdrop colour')
+
+
+def setup_render(scene, sc, log=print):
+    """LightWave global illumination and ray limits -> Cycles light paths."""
+    def get(key, default):
+        v = sc.settings.get(key) or _find_any(sc, key)
+        try:
+            return float(v[0][0]) if v else default
+        except (ValueError, IndexError):
+            return default
+    scene.render.engine = 'CYCLES'          # light falloff nodes need Cycles
+    cy = scene.cycles
+    gi = get('EnableRadiosity', 0) != 0
+    diffuse = int(get('DiffuseBounces', 1)) if gi else 0
+    refl = int(get('ReflectionLimit', 8))
+    refr = int(get('RefractionLimit', 8))
+    cy.diffuse_bounces = diffuse
+    cy.glossy_bounces = refl
+    cy.transmission_bounces = refr
+    cy.transparent_max_bounces = max(cy.transparent_max_bounces, refr)
+    cy.max_bounces = max(diffuse, refl, refr, 1)
+    if gi and get('RadiosityIntensity', 1.0) != 1.0:
+        log(f"  radiosity intensity {get('RadiosityIntensity', 1.0)} not converted")
+    log(f'  Cycles light paths: diffuse {diffuse}, glossy {refl}, transmission {refr}'
+        + ('' if gi else ' (radiosity off in LightWave: no bounced diffuse light)'))
 
 
 def _find_any(sc, key):

@@ -11,7 +11,8 @@ node graphs, lights, cameras and colour-space settings.
 > **Status: alpha (v0.2).** Tested end to end on a production scene with
 > 1,047 items, 999 object layers, a 30-bone IK rig, 106 node surfaces and
 > 213 textures. The Blender render's silhouette matches LightWave's alpha
-> pass at **0.995 IoU**. Please open an issue with any scene that doesn't
+> pass at **0.995 IoU**, and overall brightness is within 1% of LightWave's
+> render. Please open an issue with any scene that doesn't
 > come through correctly.
 
 ## Features
@@ -27,7 +28,7 @@ node graphs, lights, cameras and colour-space settings.
 | **Textures** | Found by their stored path, then by file name anywhere in the content folder, so moved files and textures shared between projects still resolve |
 | **Cameras** | Zoom factor and aperture, resolution, depth of field; target items become Track To constraints |
 | **Lights** | Distant, point, spot, area and linear lights with colour, intensity, cone and soft edge, and shadows on or off; LightWave falloff modes (off, linear, inverse distance, inverse distance²) via Cycles light nodes |
-| **Environment** | Backdrop colour and Image World; disabled plugins are respected |
+| **Environment & GI** | Backdrop colour and Image World (orientation and colour space as in LightWave); radiosity and bounce limits become Cycles light paths; disabled plugins are respected |
 | **Scene** | Frame range and fps; posed at the scene's current frame, the frame LightWave's *Render Current Frame* (F9) renders; inactive items hidden from render; LightWave colour-space settings |
 | **File versions** | Scenes from LightWave 6 onward, both with item IDs (9.6+) and without them (6–9) |
 
@@ -84,6 +85,10 @@ Tips:
   glancing angle, linear in angle.
 - **Gradients:** each key's colour is blended over the gradient background
   by the key's alpha, as LightWave does.
+- **Global illumination:** Cycles is a path tracer, so LightWave's radiosity
+  maps to light-path bounce limits (radiosity off → no diffuse bounces). Image
+  World images face LightWave's +Z at heading 0 and follow the scene's 8-bit
+  colour-space setting.
 
 ## Limitations
 
