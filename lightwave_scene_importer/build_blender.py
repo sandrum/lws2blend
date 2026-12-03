@@ -24,6 +24,7 @@ from mathutils import Matrix, Euler, Vector
 from .lwo3 import read_lwo
 from .lws import read_lws, item_ref
 from .bones import build_armature
+from .ik import apply_object_ik, find_goals
 from .materials import MaterialBuilder, read_surfaces
 from .lights import make_light, setup_world, setup_render
 
@@ -57,7 +58,7 @@ class ContentResolver:
             return None
         p = path.replace('\\', '/')
         cands = []
-        if os.path.isabs(p) or (len(p) > 1 and p[1] == ':'):
+        if _is_abs_lw_path(p):
             cands.append(p)
             # drive-letter path from another machine: try its tail under root
             parts = p.split('/')
@@ -346,7 +347,8 @@ def _apply_motion(bobj, item, frame_range, fps):
 
 def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
                subdiv_view=1, bake_animation=True, collection_name=None,
-               build_materials=True, match_color=True, import_lights=True):
+               build_materials=True, match_color=True, import_lights=True,
+               solve_object_ik=False):
     t0 = time.time()
     sc = read_lws(lws_path)
     if not content_dir:
@@ -380,6 +382,14 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
     if bake_animation and kt:
         frame_range = (int(math.floor(min(kt) * fps + 1e-6)),
                        int(math.ceil(max(kt) * fps - 1e-6)))
+
+    # object IK: solve the IK-controlled rotations before anything is posed
+    if solve_object_ik:
+        ik_frames = list(range(frame_range[0], frame_range[1] + 1)) if frame_range else []
+        apply_object_ik(sc, fps, [frame] + ik_frames, log=_log)
+    elif find_goals(sc):
+        _log(f'  object IK: {len(find_goals(sc))} goals left at their keyframed '
+             'angles (enable "Solve object IK" to pull chains onto their goals)')
 
     lo = min([first, frame] + ([frame_range[0]] if frame_range else []))
     hi = max([last, frame] + ([frame_range[1]] if frame_range else []))
@@ -571,7 +581,10 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
 def guess_content_dir(lws_path, sc):
     """LightWave stores object paths relative to the content directory,
     which is usually the scene's folder or one of its parents."""
-    paths = [it.path for it in sc.items if it.kind == 'object' and it.path]
+    # Absolute paths (objects loaded from outside the content directory)
+    # say nothing about where the content directory is.
+    paths = [it.path for it in sc.items if it.kind == 'object' and it.path
+             and not _is_abs_lw_path(it.path)]
     d = os.path.dirname(os.path.abspath(lws_path))
     start = d
     while True:
@@ -582,6 +595,11 @@ def guess_content_dir(lws_path, sc):
         if parent == d:
             return start
         d = parent
+
+
+def _is_abs_lw_path(p):
+    p = p.replace('\\', '/')
+    return p.startswith('/') or (len(p) > 1 and p[1] == ':')
 
 
 def _ambient_light(sc):

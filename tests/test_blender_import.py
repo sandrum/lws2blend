@@ -148,3 +148,60 @@ def test_ambient_light_adds_flat_surface_term(legacy_dir, tmp_path):
         got = emits[0].inputs['Color'].default_value
         assert abs(got[0] - base[0] * 0.2) < 1e-5 and abs(got[1] - base[1] * 0.1) < 1e-5
     assert build_blender._ambient_light(build_blender.read_lws(str(legacy_dir / 'Scenes' / 'old.lws'))) is None
+
+
+def test_object_ik_reaches_goal_within_limits():
+    """Two-joint arm (pitch-controlled, limited) pulled onto a goal null."""
+    import math
+    import numpy as np
+    from lightwave_scene_importer.lws import Scene, Item, Envelope, Key
+    from lightwave_scene_importer import ik
+
+    def item(kind, iid, name, parent=None, pos=(0, 0, 0)):
+        it = Item(kind, iid)
+        it.name, it.parent = name, parent
+        for ch, v in enumerate(list(pos) + [0, 0, 0, 1, 1, 1]):
+            e = Envelope()
+            e.keys.append(Key([v, 0.0]))
+            it.channels[ch] = e
+        return it
+
+    sc = Scene()
+    upper = item('null', '10000000', 'upper')
+    lower = item('null', '10000001', 'lower', '10000000', (0, -1, 0))
+    tip = item('null', '10000002', 'tip', '10000001', (0, -1, 0))
+    goal = item('null', '10000003', 'goal', None, (0, -1, 1))
+    for it in (upper, lower):
+        it.props['PController'] = [['3']]
+        it.props['PLimits'] = [['-90', '90']]
+    tip.props['GoalObject'] = [['10000003']]
+    for it in (upper, lower, tip, goal):
+        sc.items.append(it)
+        sc.by_id[it.id] = it
+    goals = ik.find_goals(sc)
+    assert len(goals) == 1 and len(goals[0][3]) == 2
+    res = ik.solve_pose(sc, goals, 0.0)
+    pose = ik._Pose(sc, 0.0)
+    for (iid, ch), v in res.items():
+        pose.base[iid]['hpb'][ch - 3] = v
+        assert -math.pi / 2 - 1e-9 <= v <= math.pi / 2 + 1e-9
+    miss = np.linalg.norm(pose.world('10000003')[:3, 3] - pose.world('10000002')[:3, 3])
+    assert miss < 1e-3
+
+
+def test_content_dir_ignores_absolute_object_paths(tmp_path):
+    """A scene mixing content-relative and absolute object paths still finds
+    its content directory (LightWave writes absolute paths for objects
+    loaded from outside it)."""
+    from lightwave_scene_importer.build_blender import guess_content_dir
+    from lightwave_scene_importer.lws import Scene, Item
+    (tmp_path / 'Objects').mkdir()
+    (tmp_path / 'Objects' / 'a.lwo').write_bytes(b'')
+    (tmp_path / 'Scenes').mkdir()
+    sc = Scene()
+    for iid, path in (('10000000', 'Objects/a.lwo'),
+                      ('10000001', 'D:Elsewhere/Objects/b.lwo')):
+        it = Item('object', iid)
+        it.path = path
+        sc.items.append(it)
+    assert guess_content_dir(str(tmp_path / 'Scenes' / 'x.lws'), sc) == str(tmp_path)

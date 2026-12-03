@@ -1,0 +1,9 @@
+<component name="libraryTable">
+  <library name="lightwave_scene_importer-0.2.1">
+    <CLASSES>
+      <root url="jar://$PROJECT_DIR$/dist/lightwave_scene_importer-0.2.1.zip!/" />
+    </CLASSES>
+    <JAVADOC />
+    <SOURCES />
+  </library>
+</component>

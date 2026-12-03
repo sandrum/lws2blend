@@ -59,6 +59,11 @@ class IMPORT_SCENE_OT_lws(bpy.types.Operator, ImportHelper):
         description="Use the scene's colour-space settings: linear 8-bit images "
                     "are read as non-colour data, and linear output uses the Raw "
                     "view transform")
+    solve_object_ik: BoolProperty(
+        name="Solve Object IK", default=False,
+        description="Pull object IK chains (items with a Goal Object) onto their "
+                    "goals, within their joint limits. LightWave often renders "
+                    "these chains only partly solved, so this is off by default")
     subdiv_render: IntProperty(
         name="Render Subdivision Cap", min=0, max=6, default=3,
         description="Cap on render subdivision when not using scene levels")
@@ -79,7 +84,8 @@ class IMPORT_SCENE_OT_lws(bpy.types.Operator, ImportHelper):
             bake_animation=self.bake_animation,
             build_materials=self.build_materials,
             import_lights=self.import_lights,
-            match_color=self.match_color)
+            match_color=self.match_color,
+            solve_object_ik=self.solve_object_ik)
         return {'FINISHED'}
 
 

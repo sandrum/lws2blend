@@ -1,12 +1,23 @@
 # Changelog
 
 ## Unreleased
+- Object IK (optional, *Solve Object IK*): items with a Goal Object pull
+  their IK-controlled heading/pitch/bank channels onto the goal, within
+  HLimits/PLimits/BLimits, solved per frame at import. Off by default:
+  LightWave's own solver often leaves these chains only partly solved, so
+  the keyframed angles are usually the closer match.
+- Content directory detection ignores absolute object paths, so scenes that
+  mix content-relative and absolute paths (objects loaded from elsewhere)
+  find their files again.
 - Ambient light: `AmbientColor` × `AmbientIntensity` is added to every
   surface as a flat emission term (surface colour × ambient), the way
   LightWave lights unshadowed areas. Older scenes that relied on ambient no
   longer render nearly black.
 - Tested on a 2004 LWSC 3 scene (Freedom Gundam, 85 layers of one LWO2
   object, 53 nulls, object IK): imports without errors.
+- Checked against a second LightWave render (Serpent, 2024: 86 layers, 8
+  lights, SkyTracer2 + Image World, radiosity): alpha IoU 0.993, brightness
+  within 2% of LightWave.
 
 ## 0.2.2 — 2026-12-03
 - Animated item settings: values written as `(envelope)` (camera zoom, focal

@@ -55,6 +55,7 @@ Requires **Blender 4.2 or later**.
 | Materials | on | Convert surfaces and textures |
 | Lights & Environment | on | Convert lights, backdrop and Image World |
 | Match LightWave Color Space | on | Follow the scene's colour settings. With LightWave's *Linear* settings, 8-bit images load as non-colour data and the view transform is set to *Raw*. |
+| Solve Object IK | off | Pull object IK chains (items with a Goal Object) onto their goals within their joint limits |
 | Viewport Subdivision | 1 | Cap on viewport subdivision for subpatches |
 | Use Scene Render Subdivision | on | Use each object's LightWave render subpatch level |
 
@@ -89,6 +90,11 @@ Tips:
   maps to light-path bounce limits (radiosity off → no diffuse bounces). Image
   World images face LightWave's +Z at heading 0 and follow the scene's 8-bit
   colour-space setting.
+- **Object IK:** with *Solve Object IK* on, every rotation channel set to
+  the IK controller is solved together (damped least squares) so each goaled
+  item reaches its Goal Object within its joint limits. LightWave's solver
+  is incremental and frequently stops short, so the default keeps the
+  keyframed angles instead.
 - **Ambient light:** LightWave's ambient colour × intensity lights every
   surface evenly, with no shadows. Each material gets an emission term of
   surface colour × ambient on top of its shading, which gives the same result.
@@ -104,6 +110,8 @@ Approximated or not converted yet:
 - Expressions, channel modifiers and motion plugins other than plain envelopes
 - IK uses Blender's solver, so long chains can settle slightly differently
   than in LightWave
+- Object IK can't reproduce LightWave's partly solved poses; it is off by
+  default and, when on, reaches the goals fully
 - LightWave 5 scenes (LWSC 1–2)
 
 ## Development
