@@ -20,8 +20,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: pip install pytest numpy pillow
@@ -34,8 +34,8 @@ jobs:
       version: ${{ steps.build.outputs.version }}
       name: ${{ steps.build.outputs.name }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Check manifest and build zip
@@ -44,10 +44,12 @@ jobs:
           zip=$(python tools/build_addon.py)
           echo "name=$(basename "$zip" .zip)" >> "$GITHUB_OUTPUT"
           echo "version=$(python -c 'import sys; sys.path.insert(0, "tools"); import build_addon; print(build_addon.version())')" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.build.outputs.name }}
+          # upload the zip as is, so the run's download is the add-on zip
+          # itself (not a zip inside a zip); the artifact takes its file name
           path: dist/*.zip
+          archive: false
           if-no-files-found: error
 
   release:
@@ -60,6 +62,19 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: v${{ needs.build.outputs.version }}
     steps:
+      # downloaded on every push to main, so this step is exercised even
+      # when there is nothing new to release
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.name }}.zip
+          path: dist
+      - name: Find the zip
+        id: zip
+        run: |
+          ls -lR dist
+          zip=$(find dist -name '*.zip' | head -1)
+          test -n "$zip" && unzip -tq "$zip"
+          echo "path=$zip" >> "$GITHUB_OUTPUT"
       - name: Skip if this version is already released
         id: exists
         run: |
@@ -67,13 +82,8 @@ jobs:
             echo "Release $TAG already exists; bump the version in blender_manifest.toml to publish a new one."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/download-artifact@v4
-        if: steps.exists.outputs.skip != 'true'
-        with:
-          name: ${{ needs.build.outputs.name }}
-          path: dist
       - name: Publish release
         if: steps.exists.outputs.skip != 'true'
         run: |
-          gh release create "$TAG" dist/*.zip --repo "$GITHUB_REPOSITORY" \
+          gh release create "$TAG" "${{ steps.zip.outputs.path }}" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "$TAG" --generate-notes
