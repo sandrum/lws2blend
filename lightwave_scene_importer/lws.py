@@ -1,0 +1,389 @@
+"""Reader for LightWave scene (.lws) files, version 3+ (LW 6 and later).
+
+Produces Item records with motion envelopes and a few type-specific
+properties. Envelopes are evaluated with LightWave's own interpolation
+rules (TCB / Hermite / Bezier / Linear / Stepped) so a pose at any frame
+can be reproduced exactly.
+"""
+import math
+
+# ---------------------------------------------------------------- envelopes
+
+SHAPE_TCB, SHAPE_HERM, SHAPE_BEZI, SHAPE_LINE, SHAPE_STEP, SHAPE_BEZ2 = range(6)
+
+
+class Key:
+    __slots__ = ('value', 'time', 'shape', 'tension', 'continuity', 'bias',
+                 'p4', 'p5', 'p6')
+
+    def __init__(self, vals):
+        v = [float(x) for x in vals] + [0.0] * 9
+        self.value, self.time = v[0], v[1]
+        self.shape = int(v[2])
+        self.tension, self.continuity, self.bias = v[3], v[4], v[5]
+        self.p4, self.p5, self.p6 = v[6], v[7], v[8]
+
+
+class Envelope:
+    def __init__(self):
+        self.keys = []
+        self.pre = 1
+        self.post = 1
+
+    # Port of the LW SDK reference evaluator (envelope.c by Ernie Wright).
+    def _outgoing(self, i):
+        k0 = self.keys[i]
+        k1 = self.keys[i + 1]
+        d = k1.value - k0.value
+        if k0.shape == SHAPE_TCB:
+            a = (1 - k0.tension) * (1 + k0.continuity) * (1 + k0.bias)
+            b = (1 - k0.tension) * (1 - k0.continuity) * (1 - k0.bias)
+            if i > 0:
+                kp = self.keys[i - 1]
+                t = (k1.time - k0.time) / (k1.time - kp.time)
+                return t * (a * (k0.value - kp.value) + b * d)
+            return b * d
+        if k0.shape == SHAPE_LINE:
+            if i > 0:
+                kp = self.keys[i - 1]
+                t = (k1.time - k0.time) / (k1.time - kp.time)
+                return t * (k0.value - kp.value + d)
+            return d
+        if k0.shape in (SHAPE_BEZI, SHAPE_HERM):
+            out = k0.continuity  # Hermite/Bezier: p2 = outgoing tangent
+            if i > 0:
+                kp = self.keys[i - 1]
+                out *= (k1.time - k0.time) / (k1.time - kp.time)
+            return out
+        return 0.0
+
+    def _incoming(self, i):
+        k0 = self.keys[i - 1]
+        k1 = self.keys[i]
+        d = k1.value - k0.value
+        if k1.shape == SHAPE_TCB:
+            a = (1 - k1.tension) * (1 - k1.continuity) * (1 + k1.bias)
+            b = (1 - k1.tension) * (1 + k1.continuity) * (1 - k1.bias)
+            if i + 1 < len(self.keys):
+                kn = self.keys[i + 1]
+                t = (k1.time - k0.time) / (kn.time - k0.time)
+                return t * (b * (kn.value - k1.value) + a * d)
+            return a * d
+        if k1.shape == SHAPE_LINE:
+            if i + 1 < len(self.keys):
+                kn = self.keys[i + 1]
+                t = (k1.time - k0.time) / (kn.time - k0.time)
+                return t * (kn.value - k1.value + d)
+            return d
+        if k1.shape in (SHAPE_BEZI, SHAPE_HERM):
+            inc = k1.tension     # Hermite/Bezier: p1 = incoming tangent
+            if i + 1 < len(self.keys):
+                kn = self.keys[i + 1]
+                inc *= (k1.time - k0.time) / (kn.time - k0.time)
+            return inc
+        return 0.0
+
+    def evaluate(self, time):
+        keys = self.keys
+        if not keys:
+            return 0.0
+        if len(keys) == 1:
+            return keys[0].value
+        first, last = keys[0], keys[-1]
+        span = last.time - first.time
+        offset = 0.0
+        if time < first.time:
+            if self.pre in (0,):                  # reset
+                return 0.0
+            if self.pre == 1 or span <= 0:        # constant
+                return first.value
+            if self.pre == 5:                     # linear
+                out = self._outgoing(0) / (keys[1].time - first.time)
+                return out * (time - first.time) + first.value
+            n = math.floor((first.time - time) / span) + 1
+            time += n * span
+            if self.pre == 4:
+                offset = -n * (last.value - first.value)
+        elif time > last.time:
+            if self.post == 0:
+                return 0.0
+            if self.post == 1 or span <= 0:
+                return last.value
+            if self.post == 5:
+                inc = self._incoming(len(keys) - 1) / (last.time - keys[-2].time)
+                return inc * (time - last.time) + last.value
+            n = math.floor((time - last.time) / span) + 1
+            time -= n * span
+            if self.post == 4:
+                offset = n * (last.value - first.value)
+
+        if time <= first.time:
+            return first.value + offset
+        if time >= last.time:
+            return last.value + offset
+        i = 1
+        while keys[i].time < time:
+            i += 1
+        k0, k1 = keys[i - 1], keys[i]
+        if time == k1.time:
+            return k1.value + offset
+        t = (time - k0.time) / (k1.time - k0.time)
+        shape = k1.shape
+        if shape == SHAPE_STEP:
+            return k0.value + offset
+        if shape == SHAPE_LINE:
+            return k0.value + t * (k1.value - k0.value) + offset
+        out = self._outgoing(i - 1)
+        inc = self._incoming(i)
+        t2 = t * t
+        t3 = t * t2
+        h2 = 3.0 * t2 - t3 - t3
+        h1 = 1.0 - h2
+        h4 = t3 - t2
+        h3 = h4 - t2 + t
+        return h1 * k0.value + h2 * k1.value + h3 * out + h4 * inc + offset
+
+
+# ---------------------------------------------------------------- items
+
+class Item:
+    def __init__(self, kind, item_id):
+        self.kind = kind            # 'object', 'null', 'bone', 'light', 'camera'
+        self.id = item_id           # hex string as in the file, e.g. '10000001'
+        self.name = ''
+        self.path = None            # object file (objects only)
+        self.layer = None           # 1-based layer number (objects only)
+        self.parent = None          # parent item id
+        self.pivot = (0.0, 0.0, 0.0)
+        self.pivot_rot = (0.0, 0.0, 0.0)
+        self.channels = {}          # channel index -> Envelope
+        self.props = {}             # remaining keyword -> list of raw values
+        self.owner = None           # bones: owning object id
+
+    def channel_value(self, ch, time, default=0.0):
+        env = self.channels.get(ch)
+        return env.evaluate(time) if env else default
+
+    def local_motion(self, time):
+        """(pos, hpb radians, scale) in LightWave space at the given time."""
+        pos = tuple(self.channel_value(c, time) for c in (0, 1, 2))
+        rot = tuple(self.channel_value(c, time) for c in (3, 4, 5))
+        scl = tuple(self.channel_value(c, time, 1.0) for c in (6, 7, 8))
+        return pos, rot, scl
+
+
+def item_ref(value):
+    """Normalize an item reference (TargetItem, GoalObject, ...) to an ID."""
+    if value is None:
+        return None
+    v = str(value).strip()
+    if len(v) == 8 and all(c in '0123456789abcdefABCDEF' for c in v):
+        return v.lower()
+    try:
+        return '1%07x' % int(v)          # older scenes: object index
+    except ValueError:
+        return None
+
+
+class Scene:
+    def __init__(self):
+        self.items = []
+        self.by_id = {}
+        self.settings = {}          # scene-level keyword -> raw values
+        self.fps = 30.0
+        self.current_camera = 0
+        self.cameras = []
+        self.clips = []
+
+    def item(self, item_id):
+        return self.by_id.get(item_id)
+
+
+_BONE_KEY_PREFIXES = (
+    'Bone', 'ShowBone', 'IK', 'Goal', 'Ctrl', 'PathAlign', 'Pivot', 'ParentItem',
+    'Spline', 'UseIK', 'HController', 'PController', 'BController', 'HLimits',
+    'PLimits', 'BLimits', 'HJoint', 'PJoint', 'BJoint', 'FullTimeIK', 'KeepGoal',
+    'NumChannels', 'Channel', 'Muscle', 'JointComp', 'Twist', 'LockedChannels',
+    'SchematicPosition', 'ItemActive', 'HStiffness', 'PStiffness', 'BStiffness',
+    'ItemColor', 'ItemExpand', 'Group', 'Hide', 'BoneWeight', 'BoneNormal',
+    'ScaleBoneStrength', 'Motion', 'BoneMotion', 'UseMorphedPositions')
+
+_ITEM_STARTS = ('LoadObjectLayer', 'LoadObject', 'AddNullObject', 'AddBone',
+                'AddLight', 'AddCamera')
+
+
+def read_lws(path):
+    with open(path, 'r', encoding='latin-1') as f:
+        lines = [l.rstrip('\r\n') for l in f]
+    if not lines or lines[0].strip() != 'LWSC':
+        raise ValueError(f'{path}: not a LightWave scene')
+    try:
+        version = int(lines[1].strip())
+    except (IndexError, ValueError):
+        version = 0
+    if version < 3:
+        raise ValueError(f'{path}: LightWave 5 (LWSC {version}) scenes are not supported; '
+                         'resave the scene in LightWave 6 or later')
+    sc = Scene()
+    sc.version = version
+    cur = None
+    last_object = None
+    obj_index = 0
+    pending_channel = None
+    i = 2
+    n = len(lines)
+    while i < n:
+        line = lines[i].strip()
+        i += 1
+        if not line:
+            continue
+        parts = line.split()
+        kw = parts[0]
+
+        if kw == '{' and len(parts) > 1 and parts[1] == 'Envelope':
+            env, i = _read_envelope(lines, i)
+            if cur is not None and pending_channel is not None:
+                cur.channels[pending_channel] = env
+            pending_channel = None
+            continue
+        if kw == '{':                       # some other block: skip balanced
+            depth = 1
+            while i < n and depth:
+                s = lines[i].strip()
+                if s.startswith('{'):
+                    depth += 1
+                elif s.startswith('}'):
+                    depth -= 1
+                i += 1
+            continue
+        if kw == 'Plugin':
+            # keep plugin bodies as raw lines (lights, environments, ...)
+            body = []
+            while i < n and lines[i].strip() != 'EndPlugin':
+                body.append(lines[i].strip())
+                i += 1
+            i += 1
+            enabled = True
+            if i < n and lines[i].strip().startswith('PluginEnabled'):
+                enabled = lines[i].strip().split()[-1] != '0'
+                i += 1
+            pclass = parts[1] if len(parts) > 1 else ''
+            pname = parts[3] if len(parts) > 3 else ''
+            owner = cur
+            if owner is not None and owner.kind == 'bone' and pclass not in ('ItemMotionHandler',):
+                owner = sc.by_id.get(owner.owner, owner)
+            # environment/image filters etc. are scene-level even though they
+            # appear after the last item in the file
+            if pclass in ('EnvironmentHandler', 'ImageFilterHandler', 'PixelFilterHandler',
+                          'VolumetricHandler', 'MasterHandler', 'GlobalIlluminationHandler',
+                          'VolumeIntegratorHandler', 'ExtRendererHandler', 'VirtualStudio'):
+                owner = None
+            store = owner.props if owner is not None else sc.settings
+            store.setdefault('Plugin', []).append((pclass, pname, body))
+            if not enabled:
+                store.setdefault('PluginDisabled', []).append((pclass, pname))
+            continue
+
+        if kw in _ITEM_STARTS:
+            # LightWave 9.6+ writes an item ID after the keyword; older
+            # scenes don't, and IDs are implied by item order.
+            def has_id(tok):
+                return len(tok) == 8 and all(c in '0123456789abcdefABCDEF' for c in tok)
+            if kw == 'LoadObjectLayer':
+                rest = line.split(' ', 3)
+                if len(rest) >= 4 and has_id(rest[2]):
+                    cur = Item('object', rest[2].lower())
+                    cur.path = rest[3]
+                else:
+                    cur = Item('object', '1%07x' % obj_index)
+                    cur.path = line.split(' ', 2)[2]
+                cur.layer = int(rest[1])
+            elif kw == 'LoadObject':
+                cur = Item('object', '1%07x' % obj_index)
+                cur.layer = 1
+                cur.path = line.split(' ', 1)[1]
+            elif kw == 'AddNullObject':
+                rest = line.split(' ', 2)
+                if len(rest) >= 2 and has_id(rest[1]):
+                    cur = Item('null', rest[1].lower())
+                    cur.name = rest[2] if len(rest) > 2 else 'Null'
+                else:
+                    cur = Item('null', '1%07x' % obj_index)
+                    cur.name = line.split(' ', 1)[1] if len(rest) > 1 else 'Null'
+            elif kw == 'AddBone':
+                owner_idx = int(last_object[1:], 16) if last_object else 0
+                bone_idx = sum(1 for it in sc.items if it.kind == 'bone' and it.owner == last_object)
+                bid = parts[1].lower() if len(parts) > 1 and has_id(parts[1]) else \
+                    '4%03x%04x' % (bone_idx, owner_idx)
+                cur = Item('bone', bid)
+                cur.owner = last_object
+            elif kw == 'AddLight':
+                lid = parts[1].lower() if len(parts) > 1 and has_id(parts[1]) else \
+                    '2%07x' % sum(1 for it in sc.items if it.kind == 'light')
+                cur = Item('light', lid)
+            elif kw == 'AddCamera':
+                cid = parts[1].lower() if len(parts) > 1 and has_id(parts[1]) else \
+                    '3%07x' % len(sc.cameras)
+                cur = Item('camera', cid)
+                sc.cameras.append(cur)
+            if cur.kind in ('object', 'null'):
+                last_object = cur.id
+                obj_index += 1
+            sc.items.append(cur)
+            sc.by_id[cur.id] = cur
+            continue
+
+        if kw == 'Channel' and cur is not None:
+            pending_channel = int(parts[1])
+            continue
+
+        # After an object's bones, LightWave resumes the object's own settings;
+        # anything that is not a bone keyword belongs to the owning object.
+        if cur is not None and cur.kind == 'bone' and not kw.startswith(_BONE_KEY_PREFIXES):
+            cur = sc.by_id.get(cur.owner, cur)
+        target = cur.props if cur is not None else sc.settings
+        if cur is not None:
+            if kw == 'ParentItem':
+                cur.parent = parts[1].lower()
+                continue
+            if kw == 'ParentObject':          # LightWave 5 style: 1-based object index
+                cur.parent = '1%07x' % (int(parts[1]) - 1)
+                continue
+            if kw == 'PivotPosition':
+                cur.pivot = tuple(float(x) for x in parts[1:4])
+                continue
+            if kw == 'PivotRotation':
+                cur.pivot_rot = tuple(float(x) for x in parts[1:4])
+                continue
+            if kw in ('BoneName', 'LightName', 'CameraName'):
+                cur.name = line.split(' ', 1)[1] if len(parts) > 1 else ''
+                continue
+        # scene-level keys that appear after items (render/camera globals)
+        if kw in ('CurrentCamera',):
+            sc.current_camera = int(parts[1])
+        if kw == 'FramesPerSecond':
+            sc.fps = float(parts[1])
+        target.setdefault(kw, []).append(parts[1:])
+        if cur is None:
+            continue
+    # scene-level settings that appear before the first item
+    return sc
+
+
+def _read_envelope(lines, i):
+    env = Envelope()
+    count = int(lines[i].strip())
+    i += 1
+    for _ in range(count):
+        p = lines[i].split()
+        i += 1
+        env.keys.append(Key(p[1:]))
+    while i < len(lines):
+        s = lines[i].strip()
+        i += 1
+        if s.startswith('Behaviors'):
+            p = s.split()
+            env.pre, env.post = int(p[1]), int(p[2])
+        elif s.startswith('}'):
+            break
+    return env, i

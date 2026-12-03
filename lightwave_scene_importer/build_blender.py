@@ -1,0 +1,626 @@
+"""Build a Blender scene from a LightWave .lws scene.
+
+LightWave is Y-up and left-handed; Blender is Z-up and right-handed.
+Swapping Y and Z converts one to the other (it is a mirror, which is
+exactly the handedness change), so:
+
+    point (x, y, z)_LW            -> (x, z, y)_Blender
+    heading/pitch/bank (H, P, B)  -> Euler 'YXZ' (-P, -B, -H)
+    scale (sx, sy, sz)            -> (sx, sz, sy)
+
+Item pivots become Blender object origins: mesh data is stored relative
+to the pivot, and the object's local transform is LightWave's
+T(position) * R(HPB) * S(scale). Children are parented directly, so the
+hierarchy and channels in Blender read the same as in LightWave.
+"""
+import math
+import os
+import time
+
+import bpy
+import numpy as np
+from mathutils import Matrix, Euler, Vector
+
+from .lwo3 import read_lwo
+from .lws import read_lws, item_ref
+from .bones import build_armature
+from .materials import MaterialBuilder, read_surfaces
+from .lights import make_light, setup_world
+
+
+def lw_to_bl(v):
+    return (v[0], v[2], v[1])
+
+
+def _log(msg):
+    print(f'[lws2blend] {msg}', flush=True)
+
+
+# ------------------------------------------------------------- texture paths
+
+class ContentResolver:
+    """Find files the way LightWave does: content-relative, absolute, and as
+    a last resort by file name anywhere under the content directory."""
+
+    def __init__(self, content_dir):
+        self.root = content_dir
+        self._index = None
+
+    def _build_index(self):
+        self._index = {}
+        for dp, dn, fn in os.walk(self.root):
+            for f in fn:
+                self._index.setdefault(f.lower(), []).append(os.path.join(dp, f))
+
+    def resolve(self, path, hint_dir=None):
+        if not path:
+            return None
+        p = path.replace('\\', '/')
+        cands = []
+        if os.path.isabs(p) or (len(p) > 1 and p[1] == ':'):
+            cands.append(p)
+            # drive-letter path from another machine: try its tail under root
+            parts = p.split('/')
+            for k in range(1, len(parts)):
+                cands.append(os.path.join(self.root, *parts[k:]))
+        else:
+            cands.append(os.path.join(self.root, p))
+        for c in cands:
+            if os.path.isfile(c):
+                return c
+        # case-insensitive / moved-file fallback: match by file name
+        if self._index is None:
+            self._build_index()
+        hits = self._index.get(os.path.basename(p).lower(), [])
+        if not hits:
+            return None
+        if len(hits) == 1:
+            return hits[0]
+        # prefer the candidate sharing the longest path tail with the request
+        def score(h):
+            a = h.replace('\\', '/').lower().split('/')[::-1]
+            b = p.lower().split('/')[::-1]
+            n = 0
+            for x, y in zip(a, b):
+                if x != y:
+                    break
+                n += 1
+            near = 1 if hint_dir and h.startswith(hint_dir) else 0
+            return (n, near)
+        return max(hits, key=score)
+
+
+# ------------------------------------------------------------- meshes
+
+def _build_mesh(name, layer, polys_idx, pivot, tags, uv_names):
+    pts = layer.points
+    if len(polys_idx) == 0:
+        return None
+    # keep only the points this subset uses
+    used = np.unique(np.concatenate([np.asarray(layer.polys[i], dtype=np.int64)
+                                     for i in polys_idx]))
+    remap = np.full(len(pts), -1, dtype=np.int64)
+    remap[used] = np.arange(len(used))
+    v = pts[used].astype(np.float64) - np.asarray(pivot, dtype=np.float64)
+    verts = v[:, [0, 2, 1]]                       # LW -> Blender axes
+
+    loop_vert_lw = []
+    loop_poly_lw = []
+    counts = []
+    for pi in polys_idx:
+        # The Y/Z swap is a mirror, so keep faces pointing outward by
+        # reversing the winding (first vertex kept in place).
+        p = layer.polys[pi]
+        poly = (p[0],) + tuple(reversed(p[1:]))
+        loop_vert_lw.extend(poly)
+        loop_poly_lw.extend([pi] * len(poly))
+        counts.append(len(poly))
+    loop_vert_lw = np.asarray(loop_vert_lw, dtype=np.int64)
+    counts = np.asarray(counts, dtype=np.int64)
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+
+    me = bpy.data.meshes.new(name)
+    me.vertices.add(len(verts))
+    me.vertices.foreach_set('co', verts.astype(np.float32).ravel())
+    me.loops.add(len(loop_vert_lw))
+    me.loops.foreach_set('vertex_index', remap[loop_vert_lw].astype(np.int32))
+    me.polygons.add(len(counts))
+    me.polygons.foreach_set('loop_start', starts.astype(np.int32))
+    # material index per polygon = surface slot
+    if layer.surf_tag is not None:
+        st = layer.surf_tag[np.asarray(polys_idx)]
+        slot = np.array([tags.get(int(t), 0) for t in st], dtype=np.int32)
+        me.polygons.foreach_set('material_index', slot)
+
+    # UVs: discontinuous (VMAD) values override per-vertex (VMAP) values
+    for uvname in uv_names:
+        cont = layer.uv_maps.get(uvname, {})
+        disc = layer.uv_discont.get(uvname, {})
+        if not cont and not disc:
+            continue
+        uvs = np.zeros((len(loop_vert_lw), 2), dtype=np.float32)
+        for li, (vi, pi) in enumerate(zip(loop_vert_lw.tolist(), loop_poly_lw)):
+            uv = disc.get((vi, pi))
+            if uv is None:
+                uv = cont.get(vi)
+            if uv is not None:
+                uvs[li] = uv
+        lay = me.uv_layers.new(name=uvname)
+        lay.data.foreach_set('uv', uvs.ravel())
+
+    # custom normals (LightWave NORM vertex maps)
+    if layer.normal_disc or layer.normal_map:
+        nrm = np.zeros((len(loop_vert_lw), 3), dtype=np.float32)
+        nd, nm = layer.normal_disc, layer.normal_map
+        for li, (vi, pi) in enumerate(zip(loop_vert_lw.tolist(), loop_poly_lw)):
+            n = nd.get((vi, pi)) or nm.get(vi)
+            if n is not None:
+                nrm[li] = (n[0], n[2], n[1])
+        me.update(calc_edges=True)
+        try:
+            me.normals_split_custom_set(nrm.tolist())
+        except Exception as e:
+            _log(f'custom normals skipped on {name}: {e}')
+
+    # morph maps -> shape keys (relative MORF and absolute SPOT)
+    if layer.morph_maps:
+        ob_tmp = bpy.data.objects.new('_tmp_shape', me)
+        ob_tmp.shape_key_add(name='Basis', from_mix=False)
+        base = verts.astype(np.float32)
+        for mname, (kind, vals) in sorted(layer.morph_maps.items()):
+            sk = ob_tmp.shape_key_add(name=mname, from_mix=False)
+            co = base.copy()
+            for vi, d in vals.items():
+                k = remap[vi] if vi < len(remap) else -1
+                if k < 0:
+                    continue
+                if kind == 'MORF':
+                    co[k] += (d[0], d[2], d[1])
+                else:
+                    co[k] = (d[0] - pivot[0], d[2] - pivot[2], d[1] - pivot[1])
+            sk.data.foreach_set('co', co.ravel())
+        bpy.data.objects.remove(ob_tmp)
+
+    # remember each vertex's LightWave point index (bones, morphs, weights)
+    att = me.attributes.new('lw_point', 'INT', 'POINT')
+    att.data.foreach_set('value', used.astype(np.int32))
+
+    me.update(calc_edges=True)
+    me.validate(clean_customdata=False)
+    return me
+
+
+def _apply_smoothing(me):
+    """LightWave smooths each surface up to its smoothing angle (SMAN)."""
+    angles = [m.get('lw_smoothing', 0.0) if m else 0.0 for m in me.materials]
+    if not angles or not len(me.polygons):
+        return
+    ang = np.array(angles, dtype=np.float32)
+    mi = np.zeros(len(me.polygons), dtype=np.int32)
+    me.polygons.foreach_get('material_index', mi)
+    mi = np.clip(mi, 0, len(ang) - 1)
+    smooth = ang[mi] > 0
+    me.polygons.foreach_set('use_smooth', smooth)
+    if smooth.any():
+        a = float(ang[ang > 0].max())
+        try:
+            me.set_sharp_from_angle(angle=min(a, math.pi))
+        except Exception:
+            pass
+
+
+class MeshCache:
+    def __init__(self, resolver, matbuilder=None):
+        self.resolver = resolver
+        self.matbuilder = matbuilder
+        self.surfaces = {}          # path -> {name: LWSurface}
+        self.objects = {}           # path -> LWObject
+        self.meshes = {}            # (path, layer, pivot) -> (face_mesh, patch_mesh)
+        self.materials = {}         # (path, surface) -> material
+
+    def lwo(self, path):
+        if path not in self.objects:
+            full = self.resolver.resolve(path)
+            if full is None:
+                raise FileNotFoundError(path)
+            t = time.time()
+            self.objects[path] = read_lwo(full)
+            self.objects[path]._full = full
+            _log(f'read {path} ({time.time() - t:.1f}s)')
+        return self.objects[path]
+
+    def surface_slots(self, path, layer):
+        obj = self.lwo(path)
+        if layer.surf_tag is None:
+            return [], {}
+        used = sorted(set(int(t) for t in np.unique(layer.surf_tag) if t >= 0))
+        names = [obj.tags[t] if t < len(obj.tags) else f'tag{t}' for t in used]
+        return names, {t: k for k, t in enumerate(used)}
+
+    def surface(self, path, name):
+        if path not in self.surfaces:
+            full = self.lwo(path)._full
+            try:
+                self.surfaces[path] = read_surfaces(full)
+            except Exception as e:                      # keep importing
+                _log(f'surface read failed for {path}: {e}')
+                self.surfaces[path] = {}
+        return self.surfaces[path].get(name)
+
+    def material(self, path, surf):
+        key = (path, surf)
+        if key not in self.materials:
+            m = bpy.data.materials.new(surf)
+            m['lw_object'] = path
+            m['lw_surface'] = surf
+            lws = self.surface(path, surf)
+            if self.matbuilder is not None:
+                try:
+                    self.matbuilder.build(m, lws, os.path.dirname(self.lwo(path)._full))
+                except Exception as e:
+                    _log(f'material {surf} ({path}) failed: {e}')
+            if lws is not None:
+                m['lw_smoothing'] = lws.smoothing or 0.0
+                m.use_backface_culling = False
+            self.materials[key] = m
+        return self.materials[key]
+
+    def get(self, path, layer_no, pivot):
+        key = (path, layer_no, tuple(round(x, 6) for x in pivot))
+        if key in self.meshes:
+            return self.meshes[key]
+        obj = self.lwo(path)
+        layer = next((l for l in obj.layers if l.number == layer_no - 1), None)
+        if layer is None:
+            self.meshes[key] = (None, None, None)
+            return self.meshes[key]
+        names, slot_of = self.surface_slots(path, layer)
+        uv_names = sorted(set(layer.uv_maps) | set(layer.uv_discont))
+        face_idx = [i for i, t in enumerate(layer.poly_type) if t in ('FACE',)]
+        ptch_idx = [i for i, t in enumerate(layer.poly_type) if t in ('PTCH', 'SUBD')]
+        base = os.path.splitext(os.path.basename(path))[0]
+        lname = layer.name or f'Layer{layer_no}'
+        fm = _build_mesh(f'{base}:{lname}', layer, face_idx, pivot, slot_of, uv_names)
+        pm = _build_mesh(f'{base}:{lname}.subpatch', layer, ptch_idx, pivot, slot_of, uv_names)
+        for me in (fm, pm):
+            if me is not None:
+                for s in names:
+                    me.materials.append(self.material(path, s))
+                _apply_smoothing(me)
+        self.meshes[key] = (fm, pm, layer)
+        return self.meshes[key]
+
+
+# ------------------------------------------------------------- transforms
+
+def _apply_motion(bobj, item, frame_range, fps):
+    """Set the pose at the current frame and bake LW envelopes to keys."""
+    bobj.rotation_mode = 'YXZ'
+
+    def setv(t):
+        (x, y, z), (h, p, b), (sx, sy, sz) = item.local_motion(t)
+        bobj.location = (x, z, y)
+        bobj.rotation_euler = (-p, -b, -h)
+        bobj.scale = (sx, sz, sy)
+
+    animated = any(len(e.keys) > 1 for e in item.channels.values())
+    if animated and frame_range:
+        f0, f1 = frame_range
+        frames = np.arange(f0, f1 + 1)
+        vals = np.array([[c for grp in item.local_motion(f / fps) for c in grp]
+                         for f in frames])
+        # columns: x y z h p b sx sy sz  -> Blender paths
+        mapping = [('location', 0, 0, 1), ('location', 1, 2, 1), ('location', 2, 1, 1),
+                   ('rotation_euler', 0, 4, -1), ('rotation_euler', 1, 5, -1),
+                   ('rotation_euler', 2, 3, -1),
+                   ('scale', 0, 6, 1), ('scale', 1, 8, 1), ('scale', 2, 7, 1)]
+        if bobj.animation_data is None:
+            bobj.animation_data_create()
+        act = bpy.data.actions.new(f'{bobj.name}Action')
+        bobj.animation_data.action = act
+        for path, idx, col, sign in mapping:
+            lwch = col
+            env = item.channels.get(lwch)
+            if env is None or len(env.keys) < 2:
+                continue
+            fc = act.fcurve_ensure_for_datablock(bobj, path, index=idx)
+            fc.keyframe_points.add(len(frames))
+            co = np.empty(2 * len(frames), dtype=np.float32)
+            co[0::2] = frames
+            co[1::2] = sign * vals[:, col]
+            fc.keyframe_points.foreach_set('co', co)
+            fc.keyframe_points.foreach_set(
+                'interpolation', [1] * len(frames))      # LINEAR between baked frames
+            fc.update()
+    return setv
+
+
+# ------------------------------------------------------------- main
+
+def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
+               subdiv_view=1, bake_animation=True, collection_name=None,
+               build_materials=True, match_color=True, import_lights=True):
+    t0 = time.time()
+    sc = read_lws(lws_path)
+    if not content_dir:
+        content_dir = guess_content_dir(lws_path, sc)
+    resolver = ContentResolver(content_dir)
+    cs8 = (sc.settings.get('ColorSpace8BitFiles') or _find_prop(sc, 'ColorSpace8BitFiles')
+           or [['"sRGB"']])[0][0].strip('"')
+    matb = MaterialBuilder(resolver, linear_8bit=(cs8.lower() == 'linear') and match_color,
+                           log=_log) if build_materials else None
+    cache = MeshCache(resolver, matb)
+    fps = sc.fps
+    scene = bpy.context.scene
+    scene.render.fps = int(round(fps))
+
+    first = int(sc.settings.get('FirstFrame', [[1]])[0][0])
+    last = int(sc.settings.get('LastFrame', [[first]])[0][0])
+    cur_frame = int(sc.settings.get('CurrentFrame', [[first]])[0][0])
+    if frame is None:
+        # LightWave's "Render Current Frame" (F9) renders CurrentFrame, which
+        # is what produced the reference images; use it as the posed frame.
+        frame = cur_frame
+
+    # animation range = span of all keys in the scene
+    kt = [k.time for it in sc.items for e in it.channels.values() for k in e.keys]
+    frame_range = None
+    if bake_animation and kt:
+        frame_range = (int(math.floor(min(kt) * fps + 1e-6)),
+                       int(math.ceil(max(kt) * fps - 1e-6)))
+
+    lo = min([first, frame] + ([frame_range[0]] if frame_range else []))
+    hi = max([last, frame] + ([frame_range[1]] if frame_range else []))
+    scene.frame_start, scene.frame_end = lo, hi
+
+    coll = bpy.data.collections.new(collection_name or os.path.basename(lws_path))
+    scene.collection.children.link(coll)
+
+    bl_of = {}
+    bone_posers = []
+    setters = []
+    sub_props = {}
+    for it in sc.items:
+        if it.kind == 'object':
+            fm, pm, layer = cache.get(it.path, it.layer, it.pivot)
+            lname = (layer.name if layer is not None and layer.name else
+                     f'Layer{it.layer}')
+            base = os.path.splitext(os.path.basename(it.path))[0]
+            name = f'{base}:{lname}'
+            data = fm if fm is not None else (pm if pm is not None else None)
+            ob = bpy.data.objects.new(name, data)
+            coll.objects.link(ob)
+            if fm is not None and pm is not None:
+                # patches live in a child object so only they get subdivided
+                pob = bpy.data.objects.new(name + '.subpatch', pm)
+                coll.objects.link(pob)
+                pob.parent = ob
+                if it.props.get('ItemActive', [['1']])[0][0] == '0':
+                    pob.hide_render = True
+                    pob.hide_set(True)
+                sub_props[pob] = it
+            elif data is pm and pm is not None:
+                sub_props[ob] = it
+        elif it.kind == 'null':
+            ob = bpy.data.objects.new(it.name or 'Null', None)
+            ob.empty_display_type = 'PLAIN_AXES'
+            coll.objects.link(ob)
+        elif it.kind == 'camera':
+            cam = bpy.data.cameras.new(it.name or 'Camera')
+            ob = bpy.data.objects.new(it.name or 'Camera', cam)
+            coll.objects.link(ob)
+            _setup_camera(cam, it)
+        elif it.kind == 'light':
+            if import_lights:
+                ob = bpy.data.objects.new(it.name or 'Light', make_light(it, log=_log))
+            else:
+                ob = bpy.data.objects.new(it.name or 'Light', None)
+                ob.empty_display_type = 'SINGLE_ARROW'
+            coll.objects.link(ob)
+        elif it.kind == 'bone':
+            continue                                              # bones: v2
+        ob['lw_item_id'] = it.id
+        if it.props.get('ItemActive', [['1']])[0][0] == '0':
+            # inactive in LightWave: keep it in the scene, but don't render it
+            ob.hide_render = True
+            ob.hide_set(True)
+        bl_of[it.id] = ob
+        if it.kind in ('camera', 'light'):
+            # cameras and lights look down +Z in LightWave, -Z in Blender
+            setters.append((ob, _camera_motion(ob, it, frame_range, fps), it))
+        else:
+            setters.append((ob, _apply_motion(ob, it, frame_range, fps), it))
+
+    # parenting (after all items exist)
+    for it in sc.items:
+        ob = bl_of.get(it.id)
+        if ob is None or not it.parent:
+            continue
+        par = bl_of.get(it.parent)
+        if par is not None:
+            ob.parent = par
+            # LightWave positions children relative to the parent's mesh
+            # origin; the Blender parent's origin sits at its pivot, so shift
+            # by -pivot. Channels then keep the exact LightWave values.
+            pp = sc.by_id[it.parent].pivot
+            ob.matrix_parent_inverse = Matrix.Translation(
+                (-pp[0], -pp[2], -pp[1]))
+
+    # targeting, render visibility and other per-item options
+    for it in sc.items:
+        ob = bl_of.get(it.id)
+        if ob is None:
+            continue
+        tgt = item_ref((it.props.get('TargetItem') or [[None]])[0][0])
+        if tgt and tgt in bl_of:
+            con = ob.constraints.new('TRACK_TO')
+            con.name = 'LW Target'
+            con.target = bl_of[tgt]
+            if it.kind in ('camera', 'light'):
+                con.track_axis, con.up_axis = 'TRACK_NEGATIVE_Z', 'UP_Y'
+            else:   # LightWave +Z/+Y are Blender +Y/+Z
+                con.track_axis, con.up_axis = 'TRACK_Y', 'UP_Z'
+        if it.kind != 'object':
+            continue
+        targets = [ob] + [c for c in ob.children if c.name.endswith('.subpatch')]
+        so = it.props.get('ShadowOptions')
+        if so:
+            bits = int(so[0][0])        # 1 self, 2 cast, 4 receive
+            for t in targets:
+                t.visible_shadow = bool(bits & 2)
+        if it.props.get('UnseenByCamera', [['0']])[0][0] == '1':
+            for t in targets:
+                t.visible_camera = False
+        if it.props.get('UnseenByRays', [['0']])[0][0] == '1':
+            for t in targets:
+                t.visible_glossy = t.visible_transmission = t.visible_diffuse = False
+        dis = it.props.get('ObjectDissolve')
+        if dis and dis[0] and dis[0][0] not in ('(envelope)',):
+            try:
+                d = float(dis[0][0])
+            except ValueError:
+                d = 0.0
+            if d >= 1.0:
+                for t in targets:
+                    t.hide_render = True
+            elif d > 0:
+                for t in targets:
+                    t['lw_dissolve'] = d
+                _log(f'  {ob.name}: {d:.0%} dissolve not converted (shown fully)')
+
+    # bones: one armature per LightWave object that owns bones
+    bone_groups = {}
+    for it in sc.items:
+        if it.kind == 'bone' and it.owner:
+            bone_groups.setdefault(it.owner, []).append(it)
+    for owner_id, bitems in bone_groups.items():
+        owner = sc.by_id.get(owner_id)
+        mob = bl_of.get(owner_id)
+        if owner is None or mob is None or owner.kind != 'object':
+            continue
+        _, _, layer = cache.get(owner.path, owner.layer, owner.pivot)
+        if layer is None:
+            continue
+        if mob.data is None:
+            continue
+        # a shared mesh must not get another instance's vertex groups baked
+        # into it; give the boned object its own copy
+        if mob.data.users > 1:
+            mob.data = mob.data.copy()
+        aob, pose_at = build_armature(owner, bitems, mob, layer, sc, coll,
+                                      frame_range, fps, bl_of, log=_log)
+        bone_posers.append(pose_at)
+
+    # subdivision for LightWave subpatches
+    for ob, it in sub_props.items():
+        lvl = it.props.get('SubPatchLevel', [['3', '3']])[0]   # LightWave default
+        mod = ob.modifiers.new('Subpatch', 'SUBSURF')
+        mod.levels = min(int(lvl[0]), subdiv_view) if subdiv_view is not None else int(lvl[0])
+        mod.render_levels = min(int(lvl[1]), subdiv_render) if subdiv_render is not None else int(lvl[1])
+        mod.boundary_smooth = 'ALL'
+
+    # pose at the requested frame
+    scene.frame_set(frame)
+    for pose_at in bone_posers:
+        pose_at(frame / fps)
+    for ob, setv, it in setters:
+        if ob.animation_data is None or ob.animation_data.action is None:
+            setv(frame / fps)
+    if import_lights:
+        setup_world(scene, sc, resolver, log=_log)
+
+    cams = [bl_of[c.id] for c in sc.cameras if c.id in bl_of]
+    if cams:
+        scene.camera = cams[min(sc.current_camera, len(cams) - 1)]
+        cam_item = sc.cameras[min(sc.current_camera, len(sc.cameras) - 1)]
+        fs = cam_item.props.get('FrameSize')
+        if fs:
+            scene.render.resolution_x, scene.render.resolution_y = int(fs[0][0]), int(fs[0][1])
+            scene.render.resolution_percentage = 100
+        pa = cam_item.props.get('PixelAspect')
+        if pa:
+            scene.render.pixel_aspect_x = 1.0
+            scene.render.pixel_aspect_y = 1.0 / max(float(pa[0][0]), 1e-6)
+
+    if match_color:
+        out_cs = (sc.settings.get('ColorSpaceOutput') or _find_prop(sc, 'ColorSpaceOutput')
+                  or [['"sRGB"']])[0][0].strip('"')
+        try:
+            scene.view_settings.view_transform = 'Raw' if out_cs.lower() == 'linear' else 'Standard'
+            scene.view_settings.look = 'None'
+        except TypeError:
+            pass
+    if matb is not None and matb.unsupported:
+        _log('approximated/unsupported: ' + ', '.join(sorted(matb.unsupported)))
+    _log(f'built {len(bl_of)} items in {time.time() - t0:.1f}s')
+    return sc, bl_of
+
+
+def guess_content_dir(lws_path, sc):
+    """LightWave stores object paths relative to the content directory,
+    which is usually the scene's folder or one of its parents."""
+    paths = [it.path for it in sc.items if it.kind == 'object' and it.path]
+    d = os.path.dirname(os.path.abspath(lws_path))
+    start = d
+    while True:
+        if paths and all(os.path.isfile(os.path.join(d, p.replace('\\', '/')))
+                         for p in paths[:20]):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return start
+        d = parent
+
+
+def _find_prop(sc, key):
+    for it in sc.items[::-1]:
+        if key in it.props:
+            return it.props[key]
+    return None
+
+
+def _setup_camera(cam, it):
+    zf = float(it.props.get('ZoomFactor', [[3.2]])[0][0])
+    ah = float(it.props.get('ApertureHeight', [[0.015]])[0][0]) * 1000.0  # mm
+    fs = it.props.get('FrameSize', [[640, 480]])[0]
+    w, h = float(fs[0]), float(fs[1])
+    # LightWave: tan(vertical_fov / 2) = 1 / zoom_factor, with the film
+    # aperture height as the vertical film size.
+    cam.sensor_fit = 'VERTICAL'
+    cam.sensor_height = ah
+    cam.sensor_width = ah * w / h
+    cam.lens = zf * ah / 2.0
+    cam.clip_start = 0.01
+    cam.clip_end = 100000.0
+    cam['lw_zoom_factor'] = zf
+    if it.props.get('DepthOfField', [['0']])[0][0] == '1':
+        cam.dof.use_dof = True
+        cam.dof.focus_distance = float(it.props.get('FocalDistance', [[10]])[0][0])
+        cam.dof.aperture_fstop = float(it.props.get('LensFStop', [[2.8]])[0][0])
+        cam.dof.aperture_blades = int(it.props.get('DiaphragmSides', [[0]])[0][0])
+        cam.dof.aperture_rotation = math.radians(
+            float(it.props.get('DiaphragmRotation', [[0]])[0][0]))
+
+
+_CAM_FIX = Matrix.Rotation(math.pi / 2, 4, 'X')   # Blender cam looks -Z; LW looks +Z
+
+
+def _lw_matrix(item, t):
+    (x, y, z), (h, p, b), (sx, sy, sz) = item.local_motion(t)
+    rot = Euler((-p, -b, -h), 'YXZ').to_matrix().to_4x4()
+    return Matrix.Translation((x, z, y)) @ rot @ Matrix.Diagonal((sx, sz, sy, 1.0))
+
+
+def _camera_motion(ob, item, frame_range, fps):
+    ob.rotation_mode = 'YXZ'
+
+    def setv(t):
+        ob.matrix_basis = _lw_matrix(item, t) @ _CAM_FIX
+
+    animated = any(len(e.keys) > 1 for e in item.channels.values())
+    if animated and frame_range:
+        for f in range(frame_range[0], frame_range[1] + 1):
+            setv(f / fps)
+            ob.keyframe_insert('location', frame=f)
+            ob.keyframe_insert('rotation_euler', frame=f)
+    return setv

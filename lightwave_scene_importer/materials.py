@@ -1,0 +1,842 @@
+"""LightWave surfaces -> Blender materials.
+
+LWO3 surfaces carry a node graph (FORM NODS): nodes (NSRV server name +
+NTAG with instance name and NDTA data) and connections (FORM NCON with
+INME = destination node, IINM = destination input, IINN = source node,
+IONM = source output). Each LightWave node is translated into one or a few
+Blender nodes; inputs that are not connected take the LightWave values.
+
+Older surfaces without nodes (COLR/DIFF/SPEC/... and BLOK texture layers)
+are converted to a Principled BSDF as well.
+"""
+import math
+import os
+import struct
+
+import bpy
+
+# ------------------------------------------------------------------ IFF tree
+
+
+def _tree(b, s, e):
+    """Parse a 4-byte-size IFF region into [(id, payload_or_children)]."""
+    out = []
+    i = s
+    while i + 8 <= e:
+        cid = b[i:i + 4]
+        sz = struct.unpack('>I', b[i + 4:i + 8])[0]
+        ds = i + 8
+        if cid == b'FORM':
+            out.append((b[ds:ds + 4].decode('latin-1'), _tree(b, ds + 4, ds + sz)))
+        else:
+            out.append((cid.decode('latin-1'), b[ds:ds + sz]))
+        i = ds + sz + (sz & 1)
+    return out
+
+
+def _s(data):
+    return data.split(b'\0', 1)[0].decode('latin-1')
+
+
+def _find(tree, key):
+    for k, v in tree:
+        if k == key:
+            return v
+    return None
+
+
+def _findall(tree, key):
+    return [v for k, v in tree if k == key]
+
+
+def _u4(data):
+    return struct.unpack('>I', data[:4])[0]
+
+
+def _f4(data):
+    return struct.unpack('>f', data[:4])[0]
+
+
+def _attr_values(ndta):
+    """Read ATTR/META/ADAT entries (node parameters) -> {name: value}."""
+    vals = {}
+    attr = _find(ndta, 'ATTR') or _find(ndta, 'SATR')
+    meta = _find(attr, 'META') if attr else None
+    adat = _find(meta, 'ADAT') if meta else None
+    if not adat:
+        return vals
+    for k, entr in adat:
+        if k != 'ENTR':
+            continue
+        name = _s(_find(entr, 'NAME') or b'')
+        valu = _find(entr, 'VALU')
+        vals[name] = _read_valu(valu) if valu else None
+    return vals
+
+
+def _read_valu(valu):
+    kind = None
+    for k, v in valu:
+        if k == '    ' and kind is None:
+            kind = _s(v)
+            raw = v[len(v.split(b'\0', 1)[0]) + 1:]
+            raw = raw[1:] if (len(kind) + 1) & 1 else raw
+            if kind == 'int' and len(raw) >= 4:
+                return struct.unpack('>i', raw[:4])[0]
+            if kind == 'double' and len(raw) >= 8:
+                return struct.unpack('>d', raw[:8])[0]
+            if kind == 'float' and len(raw) >= 4:
+                return struct.unpack('>f', raw[:4])[0]
+        elif k == 'VALU':
+            for kk, vv in v:
+                if kk == '    ' and len(vv) >= 4:
+                    n = _u4(vv)
+                    d = struct.unpack('>' + 'd' * n, vv[4:4 + 8 * n])
+                    return d[0] if n == 1 else d
+    return None
+
+
+def _vprm(tree, key, default):
+    """Image node parameters: FORM <key> { FORM VPRM { ...; FORM VPVL {f4..} } }"""
+    f = _find(tree, key)
+    if not f:
+        return default
+    vprm = _find(f, 'VPRM')
+    vpvl = _find(vprm, 'VPVL') if vprm else None
+    raw = _find(vpvl, '    ') if vpvl else None
+    if raw is None:
+        return default
+    n = (len(raw) - 2) // 4
+    v = struct.unpack('>' + 'f' * n, raw[:4 * n])
+    return v[0] if n == 1 else v
+
+
+# ------------------------------------------------------------------ parse
+
+
+class LWNode:
+    def __init__(self, server, name, ndta):
+        self.server = server
+        self.name = name
+        self.ndta = ndta or []
+        self.values = _attr_values(self.ndta) if self.ndta else {}
+        self.image = None
+        self.gradient = None
+        if server == 'Image':
+            self._parse_image()
+        elif server == 'Gradient':
+            self._parse_gradient()
+
+    def _parse_gradient(self):
+        keys = []
+        ckey = _find(self.ndta, 'CKEY')
+        cur = None
+        for k, v in (ckey or []):
+            if k == 'CKNM':
+                cur = {'pos': 0.0, 'color': (1, 1, 1), 'alpha': 1.0}
+                keys.append(cur)
+            elif cur is None:
+                continue
+            elif k == 'CKPS':
+                cur['pos'] = _vprm([('CKPS', v)], 'CKPS', 0.0)
+            elif k == 'CKCL':
+                cur['color'] = _vprm([('CKCL', v)], 'CKCL', (1, 1, 1))
+            elif k == 'CKAL':
+                cur['alpha'] = _vprm([('CKAL', v)], 'CKAL', 1.0)
+        self.gradient = {'keys': keys,
+                         'background': _vprm(self.ndta, 'CKBG', (0, 0, 0))}
+
+    def _parse_image(self):
+        t = self.ndta
+        img = {}
+        iimg = _find(t, 'IIMG')
+        if iimg:
+            clip = _find(iimg, 'CLIP')
+            if clip:
+                stil = _find(clip, 'STIL') or _find(clip, 'ISEQ')
+                if stil:
+                    img['path'] = _s(_find(stil, '    ') or b'')
+        img['uv'] = _s(_find(t, 'IUVI') or b'') or None
+        imap = _find(t, 'IMAP')
+        img['projection'] = _u4(imap) if imap else 5
+        iaxs = _find(t, 'IAXS')
+        img['axis'] = _u4(iaxs) if iaxs else 0
+        img['invert'] = bool(_u4(_find(t, 'IINV') or b'\0\0\0\0'))
+        img['opacity'] = _vprm(t, 'IOPC', 1.0)
+        img['background'] = _vprm(t, 'IBGC', (0.0, 0.0, 0.0))
+        img['scale'] = _vprm(t, 'ISCL', (1.0, 1.0, 1.0))
+        img['position'] = _vprm(t, 'IPOS', (0.0, 0.0, 0.0))
+        img['rotation'] = _vprm(t, 'IROT', (0.0, 0.0, 0.0))
+        img['u_tile'] = _u4(_find(t, 'IUTL') or b'\0\0\0\1')
+        img['v_tile'] = _u4(_find(t, 'IVTL') or b'\0\0\0\1')
+        img['u_repeat'] = _vprm(t, 'IUTD', 1.0)
+        img['v_repeat'] = _vprm(t, 'IVTD', 1.0)
+        img['pixel_blend'] = bool(_u4(_find(t, 'IPIX') or b'\0\0\0\1'))
+        self.image = img
+
+
+class LWSurface:
+    def __init__(self, name):
+        self.name = name
+        self.nodes = {}
+        self.links = []          # (dst_node, dst_input, src_node, src_output)
+        self.legacy = {}         # classic channels
+        self.blocks = []         # classic texture layers
+        self.double_sided = False
+        self.smoothing = None
+
+
+def parse_surface(obj_bytes, start, end):
+    t = _tree(obj_bytes, start, end)
+    name = None
+    surf = None
+    for k, v in t:
+        if k == '    ' and name is None:
+            name = _s(v)
+            surf = LWSurface(name)
+        elif surf is None:
+            continue
+        elif k == 'NODS':
+            _parse_nodes(v, surf)
+        elif k in ('COLR',):
+            surf.legacy['COLR'] = struct.unpack('>fff', v[:12])
+        elif k in ('DIFF', 'SPEC', 'LUMI', 'TRAN', 'REFL', 'GLOS', 'TRNL', 'RIND', 'BUMP'):
+            surf.legacy[k] = _f4(v)
+        elif k == 'SMAN':
+            surf.smoothing = _f4(v)
+        elif k == 'SIDE':
+            surf.double_sided = (struct.unpack('>H', v[:2])[0] & 3) == 3
+        elif k == 'BLOK':
+            surf.blocks.append(v)
+    return surf
+
+
+def _parse_nodes(nods, surf):
+    nnds = _find(nods, 'NNDS') or []
+    server = None
+    for k, v in nnds:
+        if k == 'NSRV':
+            server = _s(v)
+        elif k == 'NTAG' and server:
+            name = _s(_find(v, 'NNME') or b'') or server
+            surf.nodes[name] = LWNode(server, name, _find(v, 'NDTA'))
+            server = None
+    for con in _findall(nods, 'NCON'):
+        cur = {}
+        for k, v in con:
+            cur[k] = _s(v)
+            if k == 'IONM':
+                surf.links.append((cur.get('INME'), cur.get('IINM'),
+                                   cur.get('IINN'), cur.get('IONM')))
+                cur = {}
+
+
+def _sub2(b, s, e):
+    """LWO2 sub-chunks: 4-byte id + 2-byte size."""
+    out = []
+    i = s
+    while i + 6 <= e:
+        cid = b[i:i + 4].decode('latin-1')
+        sz = struct.unpack('>H', b[i + 4:i + 6])[0]
+        out.append((cid, b[i + 6:i + 6 + sz]))
+        i += 6 + sz + (sz & 1)
+    return out
+
+
+def _s0(data, i=0):
+    j = data.index(b'\0', i)
+    n = j - i + 1
+    return data[i:j].decode('latin-1'), i + n + (n & 1)
+
+
+def _vx2(data, i):
+    if data[i] == 0xFF:
+        return struct.unpack('>I', data[i:i + 4])[0] & 0xFFFFFF, i + 4
+    return struct.unpack('>H', data[i:i + 2])[0], i + 2
+
+
+def _parse_surface_lwo2(b, s, e, clips):
+    name, i = _s0(b[s:e])
+    _, i = _s0(b[s:e], i)            # source surface (unused)
+    surf = LWSurface(name)
+    for cid, d in _sub2(b, s + i, e):
+        if cid == 'COLR':
+            surf.legacy['COLR'] = struct.unpack('>fff', d[:12])
+        elif cid in ('DIFF', 'SPEC', 'LUMI', 'TRAN', 'REFL', 'GLOS', 'TRNL', 'RIND', 'BUMP'):
+            surf.legacy[cid] = struct.unpack('>f', d[:4])[0]
+        elif cid == 'SMAN':
+            surf.smoothing = struct.unpack('>f', d[:4])[0]
+        elif cid == 'SIDE':
+            surf.double_sided = (struct.unpack('>H', d[:2])[0] & 3) == 3
+        elif cid == 'BLOK':
+            blk = _parse_blok2(d, clips)
+            if blk:
+                surf.blocks.append(blk)
+    return surf
+
+
+def _parse_blok2(d, clips):
+    subs = _sub2(d, 0, len(d))
+    if not subs:
+        return None
+    htype, hdr = subs[0]
+    blk = {'type': htype, 'channel': 'COLR', 'enabled': True, 'opacity': 1.0,
+           'negative': False, 'projection': 5, 'axis': 0, 'image': None, 'uv': None,
+           'wrap': (1, 1)}
+    if htype not in ('IMAP',):
+        return blk                        # procedural / gradient: base values only
+    _, j = _s0(hdr)                       # ordinal
+    for cid, v in _sub2(hdr, j, len(hdr)):
+        if cid == 'CHAN':
+            blk['channel'] = v[:4].decode('latin-1')
+        elif cid == 'ENAB':
+            blk['enabled'] = struct.unpack('>H', v[:2])[0] != 0
+        elif cid == 'OPAC':
+            blk['opacity'] = struct.unpack('>f', v[2:6])[0]
+        elif cid == 'NEGA':
+            blk['negative'] = struct.unpack('>H', v[:2])[0] != 0
+    for cid, v in subs[1:]:
+        if cid == 'PROJ':
+            blk['projection'] = struct.unpack('>H', v[:2])[0]
+        elif cid == 'AXIS':
+            blk['axis'] = struct.unpack('>H', v[:2])[0]
+        elif cid == 'IMAG':
+            idx, _ = _vx2(v, 0)
+            blk['image'] = clips.get(idx)
+        elif cid == 'VMAP':
+            blk['uv'] = _s0(v)[0]
+        elif cid == 'WRAP':
+            blk['wrap'] = struct.unpack('>HH', v[:4])
+    return blk
+
+
+def _clips_lwo2(b, total):
+    clips = {}
+    i = 12
+    while i + 8 <= total:
+        cid = b[i:i + 4]
+        sz = struct.unpack('>I', b[i + 4:i + 8])[0]
+        if cid == b'CLIP':
+            idx = struct.unpack('>I', b[i + 8:i + 12])[0]
+            for sid, d in _sub2(b, i + 12, i + 8 + sz):
+                if sid == 'STIL':
+                    clips[idx] = _s0(d)[0]
+        i += 8 + sz + (sz & 1)
+    return clips
+
+
+def read_surfaces(lwo_path):
+    """Return {surface name: LWSurface} for an LWO2 or LWO3 object."""
+    with open(lwo_path, 'rb') as f:
+        b = f.read()
+    total = 8 + struct.unpack('>I', b[4:8])[0]
+    surfs = {}
+    if b[8:12] == b'LWO2':
+        clips = _clips_lwo2(b, total)
+        i = 12
+        while i + 8 <= total:
+            cid = b[i:i + 4]
+            sz = struct.unpack('>I', b[i + 4:i + 8])[0]
+            if cid == b'SURF':
+                srf = _parse_surface_lwo2(b, i + 8, i + 8 + sz, clips)
+                surfs[srf.name] = srf
+            i += 8 + sz + (sz & 1)
+        return surfs
+    i = 12
+    while i + 8 <= total:
+        cid = b[i:i + 4]
+        sz = struct.unpack('>I', b[i + 4:i + 8])[0]
+        if cid == b'FORM' and b[i + 8:i + 12] == b'SURF':
+            s = parse_surface(b, i + 12, i + 8 + sz)
+            if s is not None:
+                surfs[s.name] = s
+        i += 8 + sz + (sz & 1)
+    return surfs
+
+
+# ------------------------------------------------------------------ build
+
+# LightWave Principled BSDF input -> (Blender input, converter)
+_PRINCIPLED = {
+    'Color': ('Base Color', None),
+    'Roughness': ('Roughness', None),
+    'Metallic': ('Metallic', None),
+    'Specular': ('Specular IOR Level', None),
+    'Specular Tint': ('Specular Tint', 'tint'),
+    'Sheen': ('Sheen Weight', None),
+    'Sheen Tint': ('Sheen Tint', 'tint'),
+    'Subsurface': ('Subsurface Weight', None),
+    'Distance': ('Subsurface Scale', None),
+    'Luminous': ('Emission Strength', None),
+    'Luminous Color': ('Emission Color', None),
+    'Anisotropic': ('Anisotropic', None),
+    'Rotation': ('Anisotropic Rotation', None),
+    'Clearcoat': ('Coat Weight', None),
+    'Clearcoat Gloss': ('Coat Roughness', 'invert'),
+    'Transparency': ('Transmission Weight', None),
+    'Refraction Index': ('IOR', None),
+    'Normal': ('Normal', None),
+}
+
+
+class MaterialBuilder:
+    def __init__(self, resolver, linear_8bit=True, log=print):
+        self.resolver = resolver
+        self.linear_8bit = linear_8bit
+        self.log = log
+        self.images = {}
+        self.unsupported = set()
+
+    # -- images
+    def image(self, path, data=False, hint_dir=None):
+        full = self.resolver.resolve(path, hint_dir) if path else None
+        if full is None:
+            if path:
+                self.log(f'  missing image: {path}')
+            return None
+        key = (full, data)
+        if key not in self.images:
+            img = bpy.data.images.load(full, check_existing=False)
+            img.name = os.path.basename(full)
+            img['lw_path'] = path
+            try:
+                if data or self.linear_8bit:
+                    img.colorspace_settings.name = 'Non-Color'
+            except TypeError:
+                pass
+            self.images[key] = img
+        return self.images[key]
+
+    # -- material
+    def build(self, mat, surf, obj_dir=None):
+        if bpy.app.version < (5, 0, 0):      # always on from Blender 5
+            mat.use_nodes = True
+        nt = mat.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new('ShaderNodeOutputMaterial')
+        out.location = (600, 0)
+        if surf is None:
+            bsdf = nt.nodes.new('ShaderNodeBsdfPrincipled')
+            nt.links.new(bsdf.outputs[0], out.inputs['Surface'])
+            return
+        mat.use_backface_culling = False
+        if surf.nodes:
+            ok = self._build_nodes(nt, out, surf, obj_dir)
+            if ok:
+                return
+        self._build_legacy(nt, out, surf, obj_dir)
+
+    def _build_nodes(self, nt, out, surf, obj_dir):
+        # which node feeds Surface.Material?
+        src = None
+        for dst, dsti, s, so in surf.links:
+            if surf.nodes.get(dst) and surf.nodes[dst].server == 'Surface' and dsti == 'Material':
+                src = s
+        if src is None:
+            return False
+        made = {}
+
+        def make(name, x):
+            if name in made:
+                return made[name]
+            lw = surf.nodes.get(name)
+            if lw is None:
+                return None
+            made[name] = self._make_node(nt, lw, x, surf, obj_dir)
+            # wire its inputs
+            y = 300
+            for dst, dsti, s, so in surf.links:
+                if dst != name:
+                    continue
+                src_bl = make(s, x - 400)
+                if src_bl is None:
+                    continue
+                self._connect(nt, src_bl, so, made[name], lw, dsti, y)
+                y -= 220
+            return made[name]
+
+        shader = make(src, 200)
+        if shader is None or shader.get('socket_out') is None:
+            return False
+        nt.links.new(shader['socket_out'], out.inputs['Surface'])
+        return True
+
+    def _make_node(self, nt, lw, x, surf, obj_dir):
+        v = lw.values
+        res = {'node': None, 'outputs': {}, 'inputs': {}, 'socket_out': None}
+        s = lw.server
+        if s in ('Principled BSDF', 'Standard', 'Conductor', 'Dielectric',
+                 'Octane Metallic Material', 'Octane Universal Material',
+                 'Octane Glossy Material', 'Octane Diffuse Material'):
+            n = nt.nodes.new('ShaderNodeBsdfPrincipled')
+            n.label = lw.name
+            n.location = (x, 0)
+            res['node'] = n
+            res['socket_out'] = n.outputs['BSDF']
+            if s == 'Principled BSDF':
+                for lwname, (bname, conv) in _PRINCIPLED.items():
+                    val = v.get(lwname)
+                    if val is None or bname not in n.inputs:
+                        continue
+                    sock = n.inputs[bname]
+                    _set_default(sock, val, conv)
+                    res['inputs'][lwname] = (sock, conv)
+                if v.get('Luminous', 0) and 'Emission Strength' in n.inputs:
+                    pass
+                tr = v.get('Transparency') or 0
+                if tr:
+                    n.inputs['Transmission Weight'].default_value = tr
+            elif s == 'Standard':
+                col = v.get('Color', (0.8, 0.8, 0.8))
+                _set_default(n.inputs['Base Color'], col, None)
+                diff = v.get('Diffuse', 1.0)
+                if isinstance(col, tuple):
+                    n.inputs['Base Color'].default_value = (
+                        col[0] * diff, col[1] * diff, col[2] * diff, 1.0)
+                gl = v.get('Glossiness', 0.4)
+                n.inputs['Roughness'].default_value = max(0.0, 1.0 - gl)
+                n.inputs['Specular IOR Level'].default_value = v.get('Specular', 0.0)
+                n.inputs['Metallic'].default_value = v.get('Reflection', 0.0)
+                n.inputs['Transmission Weight'].default_value = v.get('Transparency', 0.0)
+                n.inputs['IOR'].default_value = v.get('Refraction Index', 1.0) or 1.0
+                lumi = v.get('Luminosity', 0.0)
+                if lumi:
+                    n.inputs['Emission Color'].default_value = n.inputs['Base Color'].default_value
+                    n.inputs['Emission Strength'].default_value = lumi
+                res['inputs'] = {'Color': (n.inputs['Base Color'], None),
+                                 'Specular': (n.inputs['Specular IOR Level'], None),
+                                 'Glossiness': (n.inputs['Roughness'], 'invert'),
+                                 'Reflection': (n.inputs['Metallic'], None),
+                                 'Transparency': (n.inputs['Transmission Weight'], None),
+                                 'Luminosity': (n.inputs['Emission Strength'], None),
+                                 'Normal': (n.inputs['Normal'], None)}
+            elif s == 'Conductor':
+                _set_default(n.inputs['Base Color'], v.get('Color', (0.9, 0.9, 0.9)), None)
+                n.inputs['Metallic'].default_value = 1.0
+                n.inputs['Roughness'].default_value = v.get('Roughness', 0.1)
+                res['inputs'] = {'Color': (n.inputs['Base Color'], None),
+                                 'Roughness': (n.inputs['Roughness'], None),
+                                 'Normal': (n.inputs['Normal'], None)}
+            elif s == 'Dielectric':
+                n.inputs['Transmission Weight'].default_value = 1.0
+                n.inputs['Roughness'].default_value = v.get('Roughness', 0.0)
+                n.inputs['IOR'].default_value = v.get('Refraction Index', 1.5) or 1.5
+                _set_default(n.inputs['Base Color'], v.get('Absorption', (1, 1, 1)), None)
+                res['inputs'] = {'Roughness': (n.inputs['Roughness'], None),
+                                 'Refraction Index': (n.inputs['IOR'], None),
+                                 'Normal': (n.inputs['Normal'], None)}
+            else:   # Octane materials: approximate
+                n.inputs['Metallic'].default_value = 1.0 if 'Metallic' in s else 0.0
+                self.unsupported.add(s + ' (approximated)')
+            res['outputs'] = {'Material': n.outputs['BSDF'], 'Color': n.outputs['BSDF']}
+            return res
+
+        if s == 'Image' and not (lw.image or {}).get('path'):
+            # no image assigned: LightWave outputs the background colour
+            bg = (lw.image or {}).get('background', (0.0, 0.0, 0.0))
+            bg = bg if isinstance(bg, tuple) else (bg, bg, bg)
+            rgb = nt.nodes.new('ShaderNodeRGB')
+            rgb.label = lw.name + ' (no image)'
+            rgb.location = (x, 0)
+            rgb.outputs[0].default_value = (bg[0], bg[1], bg[2], 1.0)
+            bw = nt.nodes.new('ShaderNodeRGBToBW')
+            bw.location = (x + 200, -80)
+            nt.links.new(rgb.outputs[0], bw.inputs['Color'])
+            res['node'] = rgb
+            res['outputs'] = {'Color': rgb.outputs[0], 'Luma': bw.outputs['Val'],
+                              'Alpha': bw.outputs['Val'], 'Result': rgb.outputs[0]}
+            return res
+
+        if s == 'Image':
+            img = lw.image or {}
+            data_hint = False
+            n = nt.nodes.new('ShaderNodeTexImage')
+            n.label = lw.name
+            n.location = (x, 0)
+            # Is the image used for data (Luma/Alpha into roughness etc.)?
+            for dst, dsti, src, so in surf.links:
+                if src == lw.name and so in ('Luma', 'Alpha') or \
+                        (src == lw.name and dsti in ('Roughness', 'Metallic', 'Normal',
+                                                     'Specular', 'Bump')):
+                    data_hint = True
+            bimg = self.image(img.get('path'), data=data_hint, hint_dir=obj_dir)
+            if bimg is not None:
+                n.image = bimg
+            n.interpolation = 'Closest' if not img.get('pixel_blend', True) else 'Linear'
+            n.extension = 'REPEAT' if img.get('u_tile', 1) == 1 else 'EXTEND'
+            if img.get('projection', 5) == 5:
+                if img.get('uv'):
+                    uv = nt.nodes.new('ShaderNodeUVMap')
+                    uv.uv_map = img['uv']
+                    uv.location = (x - 250, -150)
+                    vec = uv.outputs['UV']
+                    rep = (img.get('u_repeat', 1.0), img.get('v_repeat', 1.0))
+                    if rep != (1.0, 1.0):
+                        mp = nt.nodes.new('ShaderNodeMapping')
+                        mp.inputs['Scale'].default_value = (rep[0], rep[1], 1.0)
+                        mp.location = (x - 180, -150)
+                        nt.links.new(vec, mp.inputs['Vector'])
+                        vec = mp.outputs['Vector']
+                    nt.links.new(vec, n.inputs['Vector'])
+            else:
+                # planar / cylindrical / spherical / cubic: object-space box
+                tc = nt.nodes.new('ShaderNodeTexCoord')
+                mp = nt.nodes.new('ShaderNodeMapping')
+                tc.location = (x - 450, -150)
+                mp.location = (x - 250, -150)
+                sx, sy, sz = img.get('scale', (1, 1, 1))
+                px, py, pz = img.get('position', (0, 0, 0))
+                mp.inputs['Location'].default_value = (-px / (sx or 1), -pz / (sz or 1), -py / (sy or 1))
+                mp.inputs['Scale'].default_value = (1 / (sx or 1), 1 / (sz or 1), 1 / (sy or 1))
+                nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
+                nt.links.new(mp.outputs['Vector'], n.inputs['Vector'])
+                n.projection = 'BOX' if img.get('projection') == 3 else 'FLAT'
+                self.unsupported.add('non-UV image projection (approximated)')
+            color = n.outputs['Color']
+            if img.get('invert'):
+                inv = nt.nodes.new('ShaderNodeInvert')
+                inv.location = (x + 200, 80)
+                nt.links.new(color, inv.inputs['Color'])
+                color = inv.outputs['Color']
+            bw = nt.nodes.new('ShaderNodeRGBToBW')
+            bw.location = (x + 200, -80)
+            nt.links.new(color, bw.inputs['Color'])
+            res['node'] = n
+            res['outputs'] = {'Color': color, 'Luma': bw.outputs['Val'],
+                              'Alpha': n.outputs['Alpha'], 'Result': color}
+            return res
+
+        if s == 'Incidence':
+            # LightWave: angle between view and normal, 1.0 facing the
+            # camera, 0.0 at a glancing angle (linear in angle over 90 deg)
+            geo = nt.nodes.new('ShaderNodeNewGeometry')
+            geo.location = (x - 400, 0)
+            dot = nt.nodes.new('ShaderNodeVectorMath')
+            dot.operation = 'DOT_PRODUCT'
+            dot.location = (x - 200, 0)
+            nt.links.new(geo.outputs['Normal'], dot.inputs[0])
+            nt.links.new(geo.outputs['Incoming'], dot.inputs[1])
+            ab = nt.nodes.new('ShaderNodeMath')
+            ab.operation = 'ABSOLUTE'
+            ab.location = (x - 50, 0)
+            nt.links.new(dot.outputs['Value'], ab.inputs[0])
+            ac = nt.nodes.new('ShaderNodeMath')
+            ac.operation = 'ARCCOSINE'
+            ac.location = (x + 100, 0)
+            nt.links.new(ab.outputs[0], ac.inputs[0])
+            res_n = nt.nodes.new('ShaderNodeMath')
+            res_n.operation = 'MULTIPLY_ADD'
+            res_n.location = (x + 250, 0)
+            nt.links.new(ac.outputs[0], res_n.inputs[0])
+            res_n.inputs[1].default_value = -2.0 / math.pi
+            res_n.inputs[2].default_value = 1.0
+            res['node'] = res_n
+            out_sock = res_n.outputs[0]
+            res['outputs'] = {'Result': out_sock, 'Alpha': out_sock, 'Color': out_sock}
+            return res
+
+        if s == 'Gradient':
+            ramp = nt.nodes.new('ShaderNodeValToRGB')
+            ramp.location = (x, 0)
+            keys = sorted((lw.gradient or {}).get('keys', []), key=lambda k: k['pos'])
+            if keys:
+                cr = ramp.color_ramp
+                while len(cr.elements) > 1:
+                    cr.elements.remove(cr.elements[-1])
+                for i, k in enumerate(keys):
+                    el = cr.elements[0] if i == 0 else cr.elements.new(
+                        min(1.0, max(0.0, k['pos'])))
+                    el.position = min(1.0, max(0.0, k['pos']))
+                    c = k['color'] if isinstance(k['color'], tuple) else (k['color'],) * 3
+                    el.color = (c[0], c[1], c[2], max(0.0, min(1.0, k['alpha'])))
+            # LightWave layers each key's colour over the gradient background
+            # by the key's alpha, so the Color output is alpha-blended.
+            bgc = (lw.gradient or {}).get('background', (0.0, 0.0, 0.0))
+            bgc = bgc if isinstance(bgc, tuple) else (bgc,) * 3
+            mix = nt.nodes.new('ShaderNodeMix')
+            mix.data_type = 'RGBA'
+            mix.location = (x + 250, 0)
+            mix.inputs['A'].default_value = (bgc[0], bgc[1], bgc[2], 1.0)
+            nt.links.new(ramp.outputs['Alpha'], mix.inputs['Factor'])
+            nt.links.new(ramp.outputs['Color'], mix.inputs['B'])
+            res['node'] = ramp
+            res['inputs'] = {'Input': (ramp.inputs['Fac'], None)}
+            res['outputs'] = {'Color': mix.outputs['Result'],
+                              'Alpha': ramp.outputs['Alpha'],
+                              'Result': mix.outputs['Result']}
+            return res
+
+        if s == 'Vertex Color':
+            ca = nt.nodes.new('ShaderNodeVertexColor')
+            ca.location = (x, 0)
+            res['node'] = ca
+            res['outputs'] = {'Color': ca.outputs['Color'], 'Alpha': ca.outputs['Alpha']}
+            return res
+
+        if s == 'Crumple':
+            nz = nt.nodes.new('ShaderNodeTexNoise')
+            nz.location = (x, 0)
+            res['node'] = nz
+            res['outputs'] = {'Color': nz.outputs['Color'], 'Alpha': nz.outputs['Fac'],
+                              'Result': nz.outputs['Fac']}
+            self.unsupported.add('Crumple (approximated with Noise)')
+            return res
+
+        if s in ('Input', 'Surface'):
+            return None
+        self.unsupported.add(s)
+        return None
+
+    def _connect(self, nt, src, src_out, dst, lw_dst, dst_in, y):
+        if src is None or dst is None:
+            return
+        o = src['outputs'].get(src_out) or next(iter(src['outputs'].values()), None)
+        target = dst['inputs'].get(dst_in)
+        if o is None or target is None:
+            return
+        sock, conv = target
+        if conv in ('invert',):
+            inv = nt.nodes.new('ShaderNodeMath')
+            inv.operation = 'SUBTRACT'
+            inv.inputs[0].default_value = 1.0
+            nt.links.new(o, inv.inputs[1])
+            o = inv.outputs[0]
+        if sock.name == 'Normal':
+            nm = nt.nodes.new('ShaderNodeNormalMap')
+            nt.links.new(o, nm.inputs['Color'])
+            o = nm.outputs['Normal']
+        nt.links.new(o, sock)
+
+    # -- classic surfaces
+    def _build_legacy(self, nt, out, surf, obj_dir):
+        n = nt.nodes.new('ShaderNodeBsdfPrincipled')
+        n.location = (200, 0)
+        L = surf.legacy
+        col = L.get('COLR', (0.8, 0.8, 0.8))
+        diff = L.get('DIFF', 1.0)
+        n.inputs['Base Color'].default_value = (col[0] * diff, col[1] * diff, col[2] * diff, 1)
+        n.inputs['Specular IOR Level'].default_value = min(1.0, L.get('SPEC', 0.0))
+        n.inputs['Roughness'].default_value = 1.0 - L.get('GLOS', 0.4)
+        n.inputs['Metallic'].default_value = L.get('REFL', 0.0)
+        if L.get('TRAN'):
+            n.inputs['Transmission Weight'].default_value = L['TRAN']
+            n.inputs['IOR'].default_value = L.get('RIND', 1.0)
+        if L.get('LUMI'):
+            n.inputs['Emission Color'].default_value = n.inputs['Base Color'].default_value
+            n.inputs['Emission Strength'].default_value = L['LUMI']
+        nt.links.new(n.outputs[0], out.inputs['Surface'])
+        # image layers, applied bottom to top like LightWave's texture stack
+        y = 300
+        current = {}
+        for blk in surf.blocks:
+            if not isinstance(blk, dict):
+                self.unsupported.add('classic texture layers (LWO3 classic)')
+                continue
+            if blk['type'] != 'IMAP' or not blk['enabled'] or not blk['image']:
+                if blk['type'] != 'IMAP':
+                    self.unsupported.add(f"classic {blk['type']} texture layer")
+                continue
+            ch = blk['channel']
+            data = ch != 'COLR'
+            img = self.image(blk['image'], data=data, hint_dir=obj_dir)
+            if img is None:
+                continue
+            tex = nt.nodes.new('ShaderNodeTexImage')
+            tex.image = img
+            tex.location = (-600, y)
+            y -= 280
+            if blk['projection'] == 5 and blk.get('uv'):
+                uv = nt.nodes.new('ShaderNodeUVMap')
+                uv.uv_map = blk['uv']
+                uv.location = (-800, y + 280)
+                nt.links.new(uv.outputs['UV'], tex.inputs['Vector'])
+            elif blk['projection'] != 5:
+                tc = nt.nodes.new('ShaderNodeTexCoord')
+                tc.location = (-800, y + 280)
+                nt.links.new(tc.outputs['Object'], tex.inputs['Vector'])
+                tex.projection = 'BOX'
+                self.unsupported.add('non-UV image projection (approximated)')
+            src = tex.outputs['Color']
+            if blk['negative']:
+                inv = nt.nodes.new('ShaderNodeInvert')
+                nt.links.new(src, inv.inputs['Color'])
+                src = inv.outputs['Color']
+            target = {'COLR': 'Base Color', 'DIFF': None, 'SPEC': 'Specular IOR Level',
+                      'GLOS': 'Roughness', 'REFL': 'Metallic', 'TRAN': 'Transmission Weight',
+                      'LUMI': 'Emission Strength', 'BUMP': 'Normal'}.get(ch)
+            if ch in ('SPEC', 'GLOS', 'REFL', 'TRAN', 'LUMI', 'DIFF', 'BUMP'):
+                bw = nt.nodes.new('ShaderNodeRGBToBW')
+                nt.links.new(src, bw.inputs['Color'])
+                src = bw.outputs['Val']
+            if ch == 'GLOS':
+                inv = nt.nodes.new('ShaderNodeMath')
+                inv.operation = 'SUBTRACT'
+                inv.inputs[0].default_value = 1.0
+                nt.links.new(src, inv.inputs[1])
+                src = inv.outputs[0]
+            if ch == 'BUMP':
+                bump = nt.nodes.new('ShaderNodeBump')
+                bump.inputs['Strength'].default_value = min(1.0, L.get('BUMP', 1.0))
+                nt.links.new(src, bump.inputs['Height'])
+                nt.links.new(bump.outputs['Normal'], n.inputs['Normal'])
+                continue
+            if ch == 'DIFF':                     # diffuse scales base colour
+                mul = nt.nodes.new('ShaderNodeMix')
+                mul.data_type = 'RGBA'
+                mul.blend_type = 'MULTIPLY'
+                mul.inputs['Factor'].default_value = 1.0
+                prev = current.get('Base Color')
+                if prev is not None:
+                    nt.links.new(prev, mul.inputs['A'])
+                else:
+                    mul.inputs['A'].default_value = n.inputs['Base Color'].default_value
+                nt.links.new(src, mul.inputs['B'])
+                current['Base Color'] = mul.outputs['Result']
+                nt.links.new(mul.outputs['Result'], n.inputs['Base Color'])
+                continue
+            if target is None:
+                continue
+            sock = n.inputs[target]
+            if blk['opacity'] < 1.0 or current.get(target) is not None:
+                mix = nt.nodes.new('ShaderNodeMix')
+                mix.data_type = 'RGBA'
+                mix.inputs['Factor'].default_value = blk['opacity']
+                prev = current.get(target)
+                if prev is not None:
+                    nt.links.new(prev, mix.inputs['A'])
+                else:
+                    dv = sock.default_value
+                    mix.inputs['A'].default_value = (tuple(dv) if hasattr(dv, '__len__')
+                                                     else (dv, dv, dv, 1.0))
+                nt.links.new(src, mix.inputs['B'])
+                src = mix.outputs['Result']
+            current[target] = src
+            nt.links.new(src, sock)
+
+
+def _set_default(sock, val, conv):
+    """Set a Blender socket default from a LightWave value."""
+    try:
+        dv = sock.default_value
+        is_vec = hasattr(dv, '__len__')
+        if conv == 'tint':
+            # LightWave tints are percentages; Blender 4+ tints are colours
+            # where white means "untinted"
+            if is_vec:
+                sock.default_value = (1.0, 1.0, 1.0, 1.0)[:len(dv)]
+            return
+        if isinstance(val, (tuple, list)):
+            if is_vec:
+                vals = list(val[:3]) + [1.0] * (len(dv) - 3)
+                sock.default_value = vals[:len(dv)]
+            else:
+                sock.default_value = sum(val[:3]) / 3.0
+        else:
+            if conv == 'invert':
+                val = 1.0 - val
+            if is_vec:
+                sock.default_value = ([val] * 3 + [1.0])[:len(dv)]
+            else:
+                sock.default_value = val
+    except (TypeError, ValueError, AttributeError):
+        pass

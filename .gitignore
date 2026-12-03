@@ -1,0 +1,10 @@
+__pycache__/
+*.py[co]
+.pytest_cache/
+dist/
+*.blend
+*.blend1
+renders/
+proxies/
+.DS_Store
+Thumbs.db

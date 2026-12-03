@@ -1,0 +1,13 @@
+[project]
+name = "lightwave-scene-importer"
+version = "0.2.0"
+description = "Blender add-on that imports LightWave scenes (.lws) and objects (.lwo)"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+
+[project.optional-dependencies]
+dev = ["pytest", "numpy", "pillow"]
+blender = ["bpy"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

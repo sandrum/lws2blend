@@ -1,0 +1,202 @@
+"""LightWave lights and environment -> Blender.
+
+Light intensity follows LightWave 2018+ units: distant lights are irradiance
+(W/m^2) and map 1:1 to a Sun's strength. For point/spot/area lights, the
+LightWave falloff mode is reproduced with a Cycles light node tree, so a
+LightWave intensity of I gives irradiance I at:
+  - any distance          (Falloff Off)
+  - falling linearly to 0 at Range                (Linear)
+  - I * Range / d         (Inverse Distance)
+  - I * Range^2 / d^2     (Inverse Distance Squared)
+EEVEE ignores light node trees; those lights then fall off physically.
+"""
+import math
+import os
+
+import bpy
+
+LIGHT_TYPES = {0: 'SUN', 1: 'POINT', 2: 'SPOT', 3: 'AREA', 4: 'AREA', 5: 'AREA'}
+
+
+def _f(item, key, default):
+    v = item.props.get(key)
+    return float(v[0][0]) if v else default
+
+
+def _vec(item, key, default):
+    v = item.props.get(key)
+    return tuple(float(x) for x in v[0][:3]) if v else default
+
+
+def _plugin(item, pclass):
+    for c, name, body in item.props.get('Plugin', []):
+        if c == pclass:
+            return name, body
+    return None, []
+
+
+def _block_param(body, block):
+    """First ParameterValue inside '{ <block>' of a LightWave plugin body."""
+    inside = False
+    for ln in body:
+        if ln.startswith('{ ' + block) or ln == '{ ' + block:
+            inside = True
+            continue
+        if inside and ln.startswith('{ ParameterValue'):
+            idx = body.index(ln)
+            try:
+                return float(body[idx + 1])
+            except (ValueError, IndexError):
+                return None
+    return None
+
+
+def make_light(item, log=print):
+    ltype = int(_f(item, 'LightType', 1))
+    handler, body = _plugin(item, 'LightHandler')
+    if handler:
+        ltype = {'DistantLight': 0, 'PointLight': 1, 'SpotLight': 2,
+                 'LinearLight': 3, 'AreaLight': 4, 'DomeLight': 5}.get(handler, ltype)
+    btype = LIGHT_TYPES.get(ltype, 'POINT')
+    name = item.name or 'Light'
+    if ltype == 5:
+        log(f'  {name}: dome light approximated as area light')
+    ld = bpy.data.lights.new(name, btype)
+    col = _vec(item, 'LightColor', (1, 1, 1))
+    inten = _f(item, 'LightIntensity', 1.0)
+    ld.color = col
+    ld['lw_intensity'] = inten
+    ld['lw_type'] = ltype
+    if _f(item, 'AffectDiffuse', 1) == 0:
+        ld.diffuse_factor = 0.0
+    if _f(item, 'AffectSpecular', 1) == 0:
+        ld.specular_factor = 0.0
+    shadows = int(_f(item, 'ShadowType', 1)) != 0
+    try:
+        ld.use_shadow = shadows
+    except AttributeError:
+        pass
+    if hasattr(ld, 'cycles'):
+        try:
+            ld.cycles.cast_shadow = shadows
+        except AttributeError:
+            pass
+
+    if btype == 'SUN':
+        ld.energy = inten
+        ang = _block_param(body, 'Angle')
+        if ang:
+            ld.angle = ang
+        return ld
+
+    size = _block_param(body, 'Size') or 0.0
+    if btype == 'AREA':
+        ld.shape = 'RECTANGLE' if ltype != 3 else 'RECTANGLE'
+        ld.size = max(size, 0.01)
+        ld.size_y = 0.01 if ltype == 3 else max(size, 0.01)
+    else:
+        ld.shadow_soft_size = size
+    if btype == 'SPOT':
+        cone = math.radians(_f(item, 'LightConeAngle', 30.0))   # center to edge
+        edge = math.radians(_f(item, 'LightEdgeAngle', 5.0))
+        ld.spot_size = min(math.pi, 2 * cone)
+        ld.spot_blend = max(0.0, min(1.0, edge / cone if cone else 0.0))
+
+    # Power 4*pi W so that, before falloff, the light delivers 1 W/m^2 per
+    # unit of node strength; the node tree then applies LightWave's falloff.
+    ld.energy = 4 * math.pi
+    falloff = int(_f(item, 'LightFalloffType', 3))
+    rng = max(_f(item, 'LightRange', 1.0), 1e-6)
+    ld['lw_falloff'] = falloff
+    ld.use_nodes = True
+    nt = ld.node_tree
+    em = next((n for n in nt.nodes if n.type == 'EMISSION'), None)
+    if em is None:
+        return ld
+    lp = nt.nodes.new('ShaderNodeLightPath')
+    lp.location = (-700, 0)
+    d = lp.outputs['Ray Length']
+
+    def math_node(op, a, b, loc):
+        m = nt.nodes.new('ShaderNodeMath')
+        m.operation = op
+        m.location = loc
+        for k, v in enumerate((a, b)):
+            if isinstance(v, (int, float)):
+                m.inputs[k].default_value = v
+            else:
+                nt.links.new(v, m.inputs[k])
+        return m.outputs[0]
+
+    if falloff == 0:            # off: cancel Cycles' 1/d^2
+        s = math_node('MULTIPLY', math_node('MULTIPLY', d, d, (-500, 0)), inten, (-300, 0))
+    elif falloff == 1:          # linear to zero at range
+        lin = math_node('MAXIMUM', math_node('SUBTRACT', 1.0,
+                                             math_node('DIVIDE', d, rng, (-500, 100)),
+                                             (-350, 100)), 0.0, (-200, 100))
+        s = math_node('MULTIPLY', math_node('MULTIPLY', d, d, (-500, -100)),
+                      math_node('MULTIPLY', lin, inten, (-100, 100)), (-50, 0))
+    elif falloff == 2:          # inverse distance, nominal at range
+        s = math_node('MULTIPLY', d, inten * rng, (-300, 0))
+    else:                       # inverse distance squared, nominal at range
+        s = None
+        em.inputs['Strength'].default_value = inten * rng * rng
+    if s is not None:
+        nt.links.new(s, em.inputs['Strength'])
+    return ld
+
+
+def setup_world(scene, sc, resolver, log=print):
+    world = scene.world or bpy.data.worlds.new('World')
+    scene.world = world
+    bd = sc.settings.get('BackdropColor') or _find_any(sc, 'BackdropColor')
+    color = tuple(float(x) for x in bd[0][:3]) if bd else (0.0, 0.0, 0.0)
+    if bpy.app.version < (5, 0, 0):          # always on from Blender 5
+        world.use_nodes = True
+    nt = world.node_tree
+    bg = next((n for n in nt.nodes if n.type == 'BACKGROUND'), None)
+    if bg is None:
+        return
+    bg.inputs['Color'].default_value = (*color, 1.0)
+    disabled = set(sc.settings.get('PluginDisabled', []))
+    for pclass, pname, body in sc.settings.get('Plugin', []):
+        if pclass != 'EnvironmentHandler' or (pclass, pname) in disabled:
+            continue
+        if pname == 'LW_ImageWorld':
+            path = None
+            for k, ln in enumerate(body):
+                if ln.startswith('{ Still') and k + 1 < len(body):
+                    path = body[k + 1].strip('"')
+            vals = []
+            for ln in body:
+                try:
+                    vals.append(float(ln))
+                except ValueError:
+                    if ln.startswith('{'):
+                        break
+            heading = vals[2] if len(vals) > 2 else 0.0
+            pitch = vals[3] if len(vals) > 3 else 0.0
+            bright = vals[4] if len(vals) > 4 else 1.0
+            full = resolver.resolve(path) if path else None
+            if full is None:
+                log(f'  Image World: image {path!r} not found; using backdrop colour')
+                continue
+            env = nt.nodes.new('ShaderNodeTexEnvironment')
+            env.image = bpy.data.images.load(full, check_existing=True)
+            mp = nt.nodes.new('ShaderNodeMapping')
+            tc = nt.nodes.new('ShaderNodeTexCoord')
+            mp.inputs['Rotation'].default_value = (pitch, 0.0, -heading)
+            nt.links.new(tc.outputs['Generated'], mp.inputs['Vector'])
+            nt.links.new(mp.outputs['Vector'], env.inputs['Vector'])
+            nt.links.new(env.outputs['Color'], bg.inputs['Color'])
+            bg.inputs['Strength'].default_value = bright
+            log(f'  Image World: {os.path.basename(full)}')
+        elif pname == 'SkyTracer2':
+            log('  SkyTracer2 sky is not converted (procedural); using backdrop colour')
+
+
+def _find_any(sc, key):
+    for it in sc.items[::-1]:
+        if key in it.props:
+            return it.props[key]
+    return None
