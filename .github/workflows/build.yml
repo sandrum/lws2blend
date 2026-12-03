@@ -68,12 +68,18 @@ jobs:
         with:
           name: ${{ needs.build.outputs.name }}.zip
           path: dist
+          skip-decompress: true     # keep the add-on zip as is
       - name: Find the zip
         id: zip
         run: |
           ls -lR dist
-          zip=$(find dist -name '*.zip' | head -1)
-          test -n "$zip" && unzip -tq "$zip"
+          zip=$(find dist -type f -name '*.zip' | head -1)
+          if [ -z "$zip" ]; then
+            echo "::error::No add-on zip was downloaded"
+            exit 1
+          fi
+          unzip -l "$zip" | grep -q 'lightwave_scene_importer/blender_manifest.toml' \
+            || { echo "::error::$zip has no blender_manifest.toml"; exit 1; }
           echo "path=$zip" >> "$GITHUB_OUTPUT"
       - name: Skip if this version is already released
         id: exists
