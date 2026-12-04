@@ -14,6 +14,15 @@ import os
 import struct
 
 try:
+    from . import layers
+except ImportError:                 # loaded as a plain module (tools, tests)
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location(
+        'lwsi_layers', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'layers.py'))
+    layers = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(layers)
+
+try:
     import bpy
 except ImportError:     # surfaces can be read without Blender (tools/check_scene.py)
     bpy = None
@@ -184,7 +193,8 @@ class LWSurface:
         self.nodes = {}
         self.links = []          # (dst_node, dst_input, src_node, src_output)
         self.legacy = {}         # classic channels
-        self.blocks = []         # classic texture layers
+        self.blocks = []         # classic texture layers (layers.py dicts)
+        self.clips = {}          # clip index -> image path (LWO3)
         self.double_sided = False
         self.smoothing = None
 
@@ -272,45 +282,11 @@ def _parse_surface_lwo2(b, s, e, clips):
         elif cid == 'SIDE':
             surf.double_sided = (struct.unpack('>H', d[:2])[0] & 3) == 3
         elif cid == 'BLOK':
-            blk = _parse_blok2(d, clips)
+            blk = layers.parse_lwo2(d, clips)
             if blk:
                 surf.blocks.append(blk)
     return surf
 
-
-def _parse_blok2(d, clips):
-    subs = _sub2(d, 0, len(d))
-    if not subs:
-        return None
-    htype, hdr = subs[0]
-    blk = {'type': htype, 'channel': 'COLR', 'enabled': True, 'opacity': 1.0,
-           'negative': False, 'projection': 5, 'axis': 0, 'image': None, 'uv': None,
-           'wrap': (1, 1)}
-    if htype not in ('IMAP',):
-        return blk                        # procedural / gradient: base values only
-    _, j = _s0(hdr)                       # ordinal
-    for cid, v in _sub2(hdr, j, len(hdr)):
-        if cid == 'CHAN':
-            blk['channel'] = v[:4].decode('latin-1')
-        elif cid == 'ENAB':
-            blk['enabled'] = struct.unpack('>H', v[:2])[0] != 0
-        elif cid == 'OPAC':
-            blk['opacity'] = struct.unpack('>f', v[2:6])[0]
-        elif cid == 'NEGA':
-            blk['negative'] = struct.unpack('>H', v[:2])[0] != 0
-    for cid, v in subs[1:]:
-        if cid == 'PROJ':
-            blk['projection'] = struct.unpack('>H', v[:2])[0]
-        elif cid == 'AXIS':
-            blk['axis'] = struct.unpack('>H', v[:2])[0]
-        elif cid == 'IMAG':
-            idx, _ = _vx2(v, 0)
-            blk['image'] = clips.get(idx)
-        elif cid == 'VMAP':
-            blk['uv'] = _s0(v)[0]
-        elif cid == 'WRAP':
-            blk['wrap'] = struct.unpack('>HH', v[:4])
-    return blk
 
 
 def _clips_lwo2(b, total):
@@ -345,15 +321,26 @@ def read_surfaces(lwo_path):
                 surfs[srf.name] = srf
             i += 8 + sz + (sz & 1)
         return surfs
+    clips = {}
     i = 12
     while i + 8 <= total:
         cid = b[i:i + 4]
         sz = struct.unpack('>I', b[i + 4:i + 8])[0]
-        if cid == b'FORM' and b[i + 8:i + 12] == b'SURF':
+        if cid == b'FORM' and b[i + 8:i + 12] == b'CLIP':
+            t = _tree(b, i + 12, i + 8 + sz)
+            idx = _find(t, '    ')
+            for k, v in t:
+                if k in ('STIL', 'ISEQ') and isinstance(v, list) and idx:
+                    path = _find(v, '    ')
+                    if path:
+                        clips[_u4(idx)] = _s(path)
+        elif cid == b'FORM' and b[i + 8:i + 12] == b'SURF':
             s = parse_surface(b, i + 12, i + 8 + sz)
             if s is not None:
                 surfs[s.name] = s
         i += 8 + sz + (sz & 1)
+    for s in surfs.values():
+        s.clips = clips
     return surfs
 
 
@@ -426,10 +413,13 @@ class MaterialBuilder:
             nt.links.new(bsdf.outputs[0], out.inputs['Surface'])
             return
         mat.use_backface_culling = False
+        self.uses_position = False
         if not (surf.nodes and self._build_nodes(nt, out, surf, obj_dir)):
             self._build_legacy(nt, out, surf, obj_dir)
         if self.ambient:
             self._add_ambient(nt, out)
+        if self.uses_position:
+            mat['lw_uses_position'] = True
 
     def _add_ambient(self, nt, out):
         """Surface colour (already scaled by diffuse) times the ambient
@@ -541,6 +531,14 @@ class MaterialBuilder:
                 if lumi:
                     n.inputs['Emission Color'].default_value = n.inputs['Base Color'].default_value
                     n.inputs['Emission Strength'].default_value = lumi
+                stack = layers.node_layers(lw.ndta, surf.clips, _find)
+                if stack:
+                    base = {'Color': col if isinstance(col, tuple) else (0.8, 0.8, 0.8),
+                            'Diffuse': diff, 'Specular': v.get('Specular', 0.0),
+                            'Glossiness': gl, 'Reflection': v.get('Reflection', 0.0),
+                            'Transparency': v.get('Transparency', 0.0),
+                            'Luminosity': lumi, 'Bump': 1.0}
+                    self._stack(nt, n, base, stack, obj_dir)
                 res['inputs'] = {'Color': (n.inputs['Base Color'], None),
                                  'Specular': (n.inputs['Specular IOR Level'], None),
                                  'Glossiness': (n.inputs['Roughness'], 'invert'),
@@ -763,93 +761,25 @@ class MaterialBuilder:
             n.inputs['Emission Color'].default_value = n.inputs['Base Color'].default_value
             n.inputs['Emission Strength'].default_value = L['LUMI']
         nt.links.new(n.outputs[0], out.inputs['Surface'])
-        # image layers, applied bottom to top like LightWave's texture stack
-        y = 300
-        current = {}
+        stack = {}
         for blk in surf.blocks:
-            if not isinstance(blk, dict):
+            if isinstance(blk, dict):
+                stack.setdefault(blk['channel'], []).append(blk)
+            else:
                 self.unsupported.add('classic texture layers (LWO3 classic)')
-                continue
-            if blk['type'] != 'IMAP' or not blk['enabled'] or not blk['image']:
-                if blk['type'] != 'IMAP':
-                    self.unsupported.add(f"classic {blk['type']} texture layer")
-                continue
-            ch = blk['channel']
-            data = ch != 'COLR'
-            img = self.image(blk['image'], data=data, hint_dir=obj_dir)
-            if img is None:
-                continue
-            tex = nt.nodes.new('ShaderNodeTexImage')
-            tex.image = img
-            tex.location = (-600, y)
-            y -= 280
-            if blk['projection'] == 5 and blk.get('uv'):
-                uv = nt.nodes.new('ShaderNodeUVMap')
-                uv.uv_map = blk['uv']
-                uv.location = (-800, y + 280)
-                nt.links.new(uv.outputs['UV'], tex.inputs['Vector'])
-            elif blk['projection'] != 5:
-                tc = nt.nodes.new('ShaderNodeTexCoord')
-                tc.location = (-800, y + 280)
-                nt.links.new(tc.outputs['Object'], tex.inputs['Vector'])
-                tex.projection = 'BOX'
-                self.unsupported.add('non-UV image projection (approximated)')
-            src = tex.outputs['Color']
-            if blk['negative']:
-                inv = nt.nodes.new('ShaderNodeInvert')
-                nt.links.new(src, inv.inputs['Color'])
-                src = inv.outputs['Color']
-            target = {'COLR': 'Base Color', 'DIFF': None, 'SPEC': 'Specular IOR Level',
-                      'GLOS': 'Roughness', 'REFL': 'Metallic', 'TRAN': 'Transmission Weight',
-                      'LUMI': 'Emission Strength', 'BUMP': 'Normal'}.get(ch)
-            if ch in ('SPEC', 'GLOS', 'REFL', 'TRAN', 'LUMI', 'DIFF', 'BUMP'):
-                bw = nt.nodes.new('ShaderNodeRGBToBW')
-                nt.links.new(src, bw.inputs['Color'])
-                src = bw.outputs['Val']
-            if ch == 'GLOS':
-                inv = nt.nodes.new('ShaderNodeMath')
-                inv.operation = 'SUBTRACT'
-                inv.inputs[0].default_value = 1.0
-                nt.links.new(src, inv.inputs[1])
-                src = inv.outputs[0]
-            if ch == 'BUMP':
-                bump = nt.nodes.new('ShaderNodeBump')
-                bump.inputs['Strength'].default_value = min(1.0, L.get('BUMP', 1.0))
-                nt.links.new(src, bump.inputs['Height'])
-                nt.links.new(bump.outputs['Normal'], n.inputs['Normal'])
-                continue
-            if ch == 'DIFF':                     # diffuse scales base colour
-                mul = nt.nodes.new('ShaderNodeMix')
-                mul.data_type = 'RGBA'
-                mul.blend_type = 'MULTIPLY'
-                mul.inputs['Factor'].default_value = 1.0
-                prev = current.get('Base Color')
-                if prev is not None:
-                    nt.links.new(prev, mul.inputs['A'])
-                else:
-                    mul.inputs['A'].default_value = n.inputs['Base Color'].default_value
-                nt.links.new(src, mul.inputs['B'])
-                current['Base Color'] = mul.outputs['Result']
-                nt.links.new(mul.outputs['Result'], n.inputs['Base Color'])
-                continue
-            if target is None:
-                continue
-            sock = n.inputs[target]
-            if blk['opacity'] < 1.0 or current.get(target) is not None:
-                mix = nt.nodes.new('ShaderNodeMix')
-                mix.data_type = 'RGBA'
-                mix.inputs['Factor'].default_value = blk['opacity']
-                prev = current.get(target)
-                if prev is not None:
-                    nt.links.new(prev, mix.inputs['A'])
-                else:
-                    dv = sock.default_value
-                    mix.inputs['A'].default_value = (tuple(dv) if hasattr(dv, '__len__')
-                                                     else (dv, dv, dv, 1.0))
-                nt.links.new(src, mix.inputs['B'])
-                src = mix.outputs['Result']
-            current[target] = src
-            nt.links.new(src, sock)
+        if stack:
+            base = {'Color': tuple(col), 'Diffuse': diff,
+                    'Specular': min(1.0, L.get('SPEC', 0.0)),
+                    'Glossiness': L.get('GLOS', 0.4), 'Reflection': L.get('REFL', 0.0),
+                    'Transparency': L.get('TRAN', 0.0), 'Luminosity': L.get('LUMI', 0.0),
+                    'Bump': L.get('BUMP', 1.0)}
+            self._stack(nt, n, base, stack, obj_dir)
+
+    def _stack(self, nt, bsdf, base, stack, obj_dir):
+        ls = layers.LayerStack(self, nt, bsdf, obj_dir)
+        ls.build(base, stack)
+        if ls.used_position:
+            self.uses_position = True
 
 
 def _set_default(sock, val, conv):

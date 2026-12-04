@@ -23,5 +23,5 @@ def test_lwo2_classic_surfaces(legacy_dir):
     assert body.legacy['COLR'] == (0.800000011920929, 0.6000000238418579, 0.4000000059604645)
     assert len(body.blocks) == 1
     blk = body.blocks[0]
-    assert blk['channel'] == 'COLR' and blk['image'] == 'Images/checker.png' and blk['uv'] == 'UVMap'
+    assert blk['channel'] == 'Color' and blk['image'] == 'Images/checker.png' and blk['uv'] == 'UVMap'
     assert glow.legacy['LUMI'] == 1.0

@@ -218,3 +218,63 @@ def test_missing_and_unreadable_objects_become_placeholders(legacy_dir):
     assert gone.parent == ob['Rig']
     assert ob['Cam'].constraints[0].target == ob['Rig']
     assert not bpy.data.armatures
+
+
+PARTLY_ANIMATED = """LWSC
+5
+
+FirstFrame 0
+LastFrame 10
+CurrentFrame 5
+FramesPerSecond 10
+
+AddNullObject 10000000 Mover
+ObjectMotion
+NumChannels 6
+Channel 0
+{ Envelope
+  1
+  Key 3 0 0 0 0 0 0 0 0
+  Behaviors 1 1
+}
+Channel 1
+{ Envelope
+  1
+  Key 2 0 0 0 0 0 0 0 0
+  Behaviors 1 1
+}
+Channel 3
+{ Envelope
+  2
+  Key 0 0 3 0 0 0 0 0 0
+  Key 1 1 3 0 0 0 0 0 0
+  Behaviors 1 1
+}
+
+AddCamera 30000000
+CameraName Cam
+CameraMotion
+NumChannels 6
+ZoomFactor 3.2
+PixelAspect 1.0667
+FrameSize 640 480
+"""
+
+
+def test_static_channels_of_partly_animated_items(tmp_path):
+    """An item with some animated channels still gets its static ones
+    (here: an unanimated position next to an animated heading)."""
+    from lightwave_scene_importer import build_blender
+    p = tmp_path / 'partly.lws'
+    p.write_text(PARTLY_ANIMATED)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    build_blender.import_lws(str(p))
+    sc = bpy.context.scene
+    ob = bpy.data.objects['Mover']
+    for f, h in ((0, 0.0), (5, 0.5), (10, 1.0)):
+        sc.frame_set(f)
+        assert tuple(round(v, 6) for v in ob.location) == (3.0, 0.0, 2.0)
+        assert abs(ob.rotation_euler[2] + h) < 1e-5
+    # LightWave pixel aspect is width / height; Blender keeps both >= 1
+    assert abs(sc.render.pixel_aspect_x - 1.0667) < 1e-4
+    assert sc.render.pixel_aspect_y == 1.0

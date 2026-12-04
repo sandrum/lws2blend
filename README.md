@@ -30,7 +30,7 @@ node graphs, lights, cameras and colour-space settings.
 | **Subpatches** | Subdivision Surface modifier at the scene's subpatch levels; in mixed layers only the subpatch faces are subdivided |
 | **Hierarchy & motion** | Parenting, item pivots as object origins, animation baked with LightWave's own TCB / Hermite / Bezier / Linear / Stepped envelope math and pre/post behaviours; channel values stay identical to LightWave's |
 | **Bones & IK** | One armature per boned object; LightWave bone weights (inverse-distance falloff, limited bones, strength, weight maps); IK goals and anchors as Blender IK constraints, so the IK stays live |
-| **Materials** | LWO3 node surfaces (Principled BSDF, Standard, Conductor, Dielectric, Image, Gradient, Incidence, Vertex Color) and LWO2 classic surfaces with image texture layers |
+| **Materials** | LWO3 node surfaces (Principled BSDF, Standard, Conductor, Dielectric, Image, Gradient, Incidence, Vertex Color) and LWO2 classic surfaces; classic texture layers (on classic surfaces and inside Standard nodes) with UV, planar and cubic image projection, Turbulence / Fractal Noise, opacity and blending modes |
 | **Textures** | Found by their stored path, then by file name anywhere in the content folder, so moved files and textures shared between projects still resolve |
 | **Cameras** | Zoom factor and aperture, resolution, depth of field; target items become Track To constraints |
 | **Lights** | Distant, point, spot, area and linear lights with colour, intensity, cone and soft edge, and shadows on or off; LightWave falloff modes (off, linear, inverse distance, inverse distance²) via Cycles light nodes |
@@ -169,8 +169,12 @@ Approximated or not converted yet:
 
 - SkyTracer2 sky, image filters (HDR Expose etc.), volumetrics and fog
 - Object dissolve below 100%
-- Octane materials, Crumple and other procedural textures (approximated)
-- Non-UV image projections (box-projected)
+- Octane materials, Crumple and other procedural textures (approximated);
+  noise procedurals are close but not identical to LightWave's
+- Gradient texture layers; cylindrical and spherical image projections
+  (shown as cubic)
+- Standard-node surfaces render darker than LightWave (about half as
+  bright in one test scene); Principled BSDF surfaces match
 - Expressions, channel modifiers and motion plugins other than plain envelopes
 - IK uses Blender's solver, so long chains can settle slightly differently
   than in LightWave

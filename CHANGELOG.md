@@ -1,6 +1,18 @@
 # Changelog
 
 ## Unreleased
+- Fix: items with some animated channels lost their static ones (e.g. an
+  unanimated position next to an animated rotation stayed at 0,0,0),
+  scattering posed hierarchies. Delta Plus + Unicorn scene: silhouette
+  match 24% -> 99.8% against the LightWave render.
+- Fix: camera pixel aspect (`PixelAspect`) was clamped away by Blender;
+  it now sets Blender's horizontal pixel aspect.
+- Texture layers inside Standard nodes (how LightWave 2018+ stores
+  upgraded classic surfaces) are converted, with the classic texture stack
+  shared with LWO2 surfaces: image maps with UV, planar and cubic
+  projection (texture centre, size and rotation in object space),
+  Turbulence / Fractal Noise procedurals, layer opacity, blending modes,
+  alpha layers and negative. Gradient layers are still skipped.
 - `tools/check_scene.py`: lists every object and image a scene (or every
   scene under a folder) needs, and which are missing or unreadable, using
   the importer's own file search. No Blender needed; exit status 1 when

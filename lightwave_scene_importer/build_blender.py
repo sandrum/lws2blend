@@ -25,6 +25,7 @@ from .lwo3 import read_lwo
 from .lws import read_lws, item_ref
 from .content import ContentResolver, guess_content_dir
 from .bones import build_armature
+from .layers import POSITION_ATTR
 from .ik import apply_object_ik, find_goals
 from .materials import MaterialBuilder, read_surfaces
 from .lights import make_light, setup_world, setup_render
@@ -157,6 +158,16 @@ def _apply_smoothing(me):
             pass
 
 
+def _add_lw_position(me, layer, polys_idx):
+    """Original LightWave object-space point positions (Blender axis
+    order), for projected and procedural textures."""
+    used = np.unique(np.concatenate([np.asarray(layer.polys[i], dtype=np.int64)
+                                     for i in polys_idx]))
+    pos = layer.points[used].astype(np.float32)[:, [0, 2, 1]]
+    attr = me.attributes.new(POSITION_ATTR, 'FLOAT_VECTOR', 'POINT')
+    attr.data.foreach_set('vector', pos.ravel())
+
+
 class MeshCache:
     def __init__(self, resolver, matbuilder=None):
         self.resolver = resolver
@@ -244,6 +255,8 @@ class MeshCache:
                 for s in names:
                     me.materials.append(self.material(path, s))
                 _apply_smoothing(me)
+                if any(m.get('lw_uses_position') for m in me.materials if m):
+                    _add_lw_position(me, layer, face_idx if me is fm else ptch_idx)
         self.meshes[key] = (fm, pm, layer)
         return self.meshes[key]
 
@@ -504,9 +517,11 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
     scene.frame_set(frame)
     for pose_at in bone_posers:
         pose_at(frame / fps)
+    # every channel gets its value at the pose frame: animated channels are
+    # then driven by their keys, static ones keep the value set here
     for ob, setv, it in setters:
-        if ob.animation_data is None or ob.animation_data.action is None:
-            setv(frame / fps)
+        setv(frame / fps)
+    scene.frame_set(frame)
     if import_lights:
         setup_world(scene, sc, resolver, log=_log,
                     linear_8bit=bool(matb and matb.linear_8bit))
@@ -521,8 +536,11 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
             scene.render.resolution_y = int(cam_item.value('FrameSize', 0, 480, 1))
             scene.render.resolution_percentage = 100
         if 'PixelAspect' in cam_item.props:
-            scene.render.pixel_aspect_x = 1.0
-            scene.render.pixel_aspect_y = 1.0 / max(cam_item.value('PixelAspect', 0, 1.0), 1e-6)
+            # LightWave pixel aspect = pixel width / height. Blender keeps
+            # both of its values >= 1, so put the larger side on that axis.
+            pa = max(cam_item.value('PixelAspect', 0, 1.0), 1e-6)
+            scene.render.pixel_aspect_x = pa if pa >= 1.0 else 1.0
+            scene.render.pixel_aspect_y = 1.0 if pa >= 1.0 else 1.0 / pa
 
     if match_color:
         out_cs = (sc.settings.get('ColorSpaceOutput') or _find_prop(sc, 'ColorSpaceOutput')
