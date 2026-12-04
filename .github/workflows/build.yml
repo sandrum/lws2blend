@@ -1,9 +1,12 @@
 name: Build add-on
 
 # Every push and pull request: run the tests, then build the add-on zip.
-# Pushes to main only: once tests and build pass, publish the zip as the
-# release v<version> (version from blender_manifest.toml). A version that
-# already has a release is skipped, so bump the version to release again.
+# Pushes to main only: once tests and build pass, publish the zip as a new
+# release. The version is worked out by tools/next_version.py: when the
+# add-on code changed since the newest release tag, the minor version goes
+# up (v0.3.0 -> 0.4.0); a higher version written into blender_manifest.toml
+# by hand wins (e.g. 1.0.0). Pushes that only touch docs, tests or CI
+# rebuild the current version without releasing.
 #
 # Blender isn't installed here: the tests that need it skip themselves.
 
@@ -31,19 +34,25 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.build.outputs.version }}
+      version: ${{ steps.ver.outputs.version }}
+      release: ${{ steps.ver.outputs.release }}
       name: ${{ steps.build.outputs.name }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0              # tags, to find the newest release
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: Work out the version
+        id: ver
+        run: |
+          python tools/next_version.py | tee -a "$GITHUB_OUTPUT"
       - name: Check manifest and build zip
         id: build
         run: |
-          zip=$(python tools/build_addon.py)
+          zip=$(python tools/build_addon.py --set-version "${{ steps.ver.outputs.version }}")
           echo "name=$(basename "$zip" .zip)" >> "$GITHUB_OUTPUT"
-          echo "version=$(python -c 'import sys; sys.path.insert(0, "tools"); import build_addon; print(build_addon.version())')" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           # upload the zip as is, so the run's download is the add-on zip
@@ -54,7 +63,9 @@ jobs:
 
   release:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
+      && needs.build.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -85,7 +96,7 @@ jobs:
         id: exists
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "Release $TAG already exists; bump the version in blender_manifest.toml to publish a new one."
+            echo "Release $TAG already exists."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
       - name: Publish release
