@@ -201,14 +201,33 @@ lightwave_scene_importer/   the add-on
   build_blender.py          builds the Blender scene (axes, pivots, hierarchy, motion)
   bones.py                  armatures, LightWave bone weights, IK
   ik.py                     object IK solver (Solve Object IK)
+  layers.py                 classic texture layers (projections, procedurals, blending)
   materials.py              surface node graphs and classic surfaces → shaders
   lights.py                 lights, falloff, environment
 tests/                      pytest suite
   fixtures/make_legacy.py   generates a LightWave 6-style scene and LWO2 object
 dev/                        verification tools and the library survey
 tools/build_addon.py        checks the manifest, builds dist/lightwave_scene_importer-<version>.zip
+tools/next_version.py       the version the next release gets
 tools/check_scene.py        lists the objects and images scenes need, and which are missing
 ```
+
+### Versions and releases
+
+Every push to `main` runs the tests and builds the add-on. When the add-on
+code (`lightwave_scene_importer/`) changed since the newest release, CI
+publishes a new release with the minor version raised (v0.3.0 → v0.4.0);
+pushes that only touch docs, tests or CI rebuild without releasing. The
+version is stamped into the zip's manifest, `bl_info` and `pyproject.toml`
+at build time, so nothing needs editing by hand. To choose a version
+yourself (a 1.0.0, or a patch release), set it with
+
+```bash
+python tools/build_addon.py --set-version 1.0.0
+```
+
+and commit; CI uses any version higher than the newest release as is.
+`python tools/next_version.py` shows what the next build will be.
 
 ### Checking an import against LightWave
 

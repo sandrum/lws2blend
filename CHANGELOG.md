@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- Releases are versioned automatically: each push to main that changes the
+  add-on publishes a release with the minor version raised (from v0.2.3 the
+  next is v0.3.0). `tools/next_version.py` works the version out;
+  `tools/build_addon.py --set-version X.Y.Z` stamps it (or a version chosen
+  by hand) into the manifest, `bl_info` and `pyproject.toml`.
 - Fix: items with some animated channels lost their static ones (e.g. an
   unanimated position next to an animated rotation stayed at 0,0,0),
   scattering posed hierarchies. Delta Plus + Unicorn scene: silhouette

@@ -2,6 +2,9 @@
 
     python tools/build_addon.py            -> dist/lightwave_scene_importer-<version>.zip
     python tools/build_addon.py --check    -> only check the manifest
+    python tools/build_addon.py --set-version 0.4.0
+                                           -> write 0.4.0 into the manifest,
+                                              bl_info and pyproject.toml first
 
 Before building, the manifest is checked against the rules Blender's
 extension installer enforces (so a zip Blender would refuse fails here),
@@ -64,7 +67,29 @@ def check():
     return errors
 
 
+def set_version(ver):
+    """Write one version into the manifest, bl_info and pyproject.toml."""
+    if not re.fullmatch(r'\d+\.\d+\.\d+', ver):
+        sys.exit(f'error: version "{ver}" must look like 1.2.3')
+    edits = (
+        (MANIFEST, r'(?m)^version = "[^"]*"', f'version = "{ver}"'),
+        (os.path.join(ROOT, 'pyproject.toml'), r'(?m)^version = "[^"]*"', f'version = "{ver}"'),
+        (os.path.join(ROOT, PKG, '__init__.py'), r'"version": \(\d+, \d+, \d+\)',
+         '"version": ({}, {}, {})'.format(*ver.split('.'))),
+    )
+    for path, pattern, repl in edits:
+        with open(path, newline='') as f:
+            text = f.read()
+        new, n = re.subn(pattern, repl, text, count=1)
+        if n != 1:
+            sys.exit(f'error: no version found in {os.path.relpath(path, ROOT)}')
+        with open(path, 'w', newline='') as f:
+            f.write(new)
+
+
 def main():
+    if '--set-version' in sys.argv:
+        set_version(sys.argv[sys.argv.index('--set-version') + 1])
     errors = check()
     if errors:
         for e in errors:
