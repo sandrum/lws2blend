@@ -25,7 +25,7 @@ from .lwo3 import read_lwo
 from .lws import read_lws, item_ref
 from .content import ContentResolver, guess_content_dir
 from .bones import build_armature
-from .layers import POSITION_ATTR
+from .layers import POSITION_ATTR, WEIGHT_ATTR
 from .ik import apply_object_ik, find_goals
 from .materials import MaterialBuilder, read_surfaces
 from .lights import make_light, setup_world, setup_render
@@ -168,6 +168,21 @@ def _add_lw_position(me, layer, polys_idx):
     attr.data.foreach_set('vector', pos.ravel())
 
 
+def _add_weight_maps(me, layer, polys_idx, names):
+    """LightWave weight maps as point attributes, for gradient layers."""
+    used = np.unique(np.concatenate([np.asarray(layer.polys[i], dtype=np.int64)
+                                     for i in polys_idx]))
+    where = {int(p): k for k, p in enumerate(used)}
+    for name in names:
+        w = np.zeros(len(used), np.float32)
+        for p, v in layer.weight_maps.get(name, {}).items():
+            k = where.get(int(p))
+            if k is not None:
+                w[k] = v
+        attr = me.attributes.new(WEIGHT_ATTR + name, 'FLOAT', 'POINT')
+        attr.data.foreach_set('value', w)
+
+
 class MeshCache:
     def __init__(self, resolver, matbuilder=None):
         self.resolver = resolver
@@ -255,8 +270,12 @@ class MeshCache:
                 for s in names:
                     me.materials.append(self.material(path, s))
                 _apply_smoothing(me)
+                idx = face_idx if me is fm else ptch_idx
                 if any(m.get('lw_uses_position') for m in me.materials if m):
-                    _add_lw_position(me, layer, face_idx if me is fm else ptch_idx)
+                    _add_lw_position(me, layer, idx)
+                wmaps = {w for m in me.materials if m for w in m.get('lw_weight_maps', [])}
+                if wmaps:
+                    _add_weight_maps(me, layer, idx, wmaps)
         self.meshes[key] = (fm, pm, layer)
         return self.meshes[key]
 
@@ -329,7 +348,8 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
     if ambient:
         _log(f'  ambient light {tuple(round(a, 3) for a in ambient)} added to surfaces')
     matb = MaterialBuilder(resolver, linear_8bit=(cs8.lower() == 'linear') and match_color,
-                           log=_log, ambient=ambient) if build_materials else None
+                           log=_log, ambient=ambient,
+                           classic_diffuse=match_color) if build_materials else None
     cache = MeshCache(resolver, matb)
     fps = sc.fps
     scene = bpy.context.scene
@@ -526,6 +546,8 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
         setup_world(scene, sc, resolver, log=_log,
                     linear_8bit=bool(matb and matb.linear_8bit))
         setup_render(scene, sc, log=_log)
+    if matb and matb.classic_diffuse:
+        _classic_glossy_visibility(scene, coll, _log)
 
     cams = [bl_of[c.id] for c in sc.cameras if c.id in bl_of]
     if cams:
@@ -560,6 +582,43 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
         _log('approximated/unsupported: ' + ', '.join(sorted(matb.unsupported)))
     _log(f'built {len(bl_of)} items in {time.time() - t0:.1f}s')
     return sc, bl_of
+
+
+def _classic_glossy_visibility(scene, coll, log):
+    """LightWave's classic specular shows lights only. When every surface is
+    classic/Standard, hide objects from glossy rays so the highlights see
+    the lights alone (other objects then don't appear in reflections), and
+    hide the backdrop too when no surface uses Reflection."""
+    mats = {m for ob in coll.all_objects if ob.type == 'MESH'
+            for m in ob.data.materials if m and m.node_tree}
+    classic = reflects = False
+    for m in mats:
+        for n in m.node_tree.nodes:
+            if n.bl_idname != 'ShaderNodeBsdfPrincipled':
+                continue
+            if not n.get('lw_classic_diffuse'):
+                return                      # physically based surfaces: keep reflections
+            met = n.inputs['Metallic']
+            reflects |= bool(met.links) or met.default_value > 0.0
+            classic = True
+    if not classic:
+        return
+    for ob in coll.all_objects:
+        if ob.type == 'MESH':
+            ob.visible_glossy = False
+    w = scene.world
+    if not reflects and w and w.node_tree:
+        nt = w.node_tree
+        out = next((n for n in nt.nodes if n.bl_idname == 'ShaderNodeOutputWorld'), None)
+        if out and out.inputs['Surface'].links:
+            src = out.inputs['Surface'].links[0].from_socket
+            lp = nt.nodes.new('ShaderNodeLightPath')
+            mix = nt.nodes.new('ShaderNodeMixShader')
+            nt.links.new(lp.outputs['Is Glossy Ray'], mix.inputs['Fac'])
+            nt.links.new(src, mix.inputs[1])
+            nt.links.new(mix.outputs[0], out.inputs['Surface'])
+    log('  classic surfaces: highlights see lights only'
+        + ('' if reflects else ' (no reflective surfaces: backdrop hidden from them too)'))
 
 
 def _ambient_light(sc):

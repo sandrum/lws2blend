@@ -370,8 +370,13 @@ _PRINCIPLED = {
 
 
 class MaterialBuilder:
-    def __init__(self, resolver, linear_8bit=True, log=print, ambient=None):
+    def __init__(self, resolver, linear_8bit=True, log=print, ambient=None,
+                 classic_diffuse=True):
         self.resolver = resolver
+        # LightWave's Standard material and classic surfaces shade diffuse as
+        # colour x diffuse x light, without the 1/pi of a physical diffuse
+        # (measured: exactly pi brighter, any light type or angle)
+        self.classic_diffuse = classic_diffuse
         self.linear_8bit = linear_8bit
         # LightWave ambient light (colour * intensity): a flat, unshadowed
         # term added to every diffuse surface.
@@ -379,6 +384,7 @@ class MaterialBuilder:
         self.log = log
         self.images = {}
         self.unsupported = set()
+        self.has_classic_specular = False
 
     # -- images
     def image(self, path, data=False, hint_dir=None):
@@ -414,12 +420,111 @@ class MaterialBuilder:
             return
         mat.use_backface_culling = False
         self.uses_position = False
+        self.weight_maps = set()
         if not (surf.nodes and self._build_nodes(nt, out, surf, obj_dir)):
             self._build_legacy(nt, out, surf, obj_dir)
         if self.ambient:
             self._add_ambient(nt, out)
+        if self.classic_diffuse:
+            self._scale_classic_diffuse(nt)
         if self.uses_position:
             mat['lw_uses_position'] = True
+        if self.weight_maps:
+            mat['lw_weight_maps'] = sorted(self.weight_maps)
+
+    def _scale_classic_diffuse(self, nt):
+        """LightWave's Standard/classic shading, measured against LightWave
+        2018+ renders (dev/make_std_test.py):
+
+        * diffuse is colour x diffuse x light, pi times a physical diffuse,
+          for what the camera (or a reflection) sees, while light bounced
+          between surfaces by radiosity stays physical;
+        * the specular highlight is a Phong-like lobe much tighter and
+          stronger than Principled's, also left out of diffuse bounces.
+        """
+        for n in list(nt.nodes):
+            if n.bl_idname != 'ShaderNodeBsdfPrincipled' or not n.get('lw_classic_diffuse'):
+                continue
+            x, y = n.location
+            lp = nt.nodes.new('ShaderNodeLightPath')
+            lp.location = (x - 700, y + 450)
+            # pi on camera/glossy rays, 1 on diffuse bounces
+            k = nt.nodes.new('ShaderNodeMath')
+            k.operation = 'MULTIPLY_ADD'
+            k.location = (x - 500, y + 450)
+            nt.links.new(lp.outputs['Is Diffuse Ray'], k.inputs[0])
+            k.inputs[1].default_value = 1.0 - math.pi
+            k.inputs[2].default_value = math.pi
+            base = n.inputs['Base Color']
+            mul = nt.nodes.new('ShaderNodeMix')
+            mul.data_type = 'RGBA'
+            mul.blend_type = 'MULTIPLY'
+            mul.label = 'LW diffuse (x pi)'
+            mul.location = (x - 250, y + 300)
+            socks = {s.identifier: s for s in mul.inputs}
+            socks['Factor_Float'].default_value = 1.0
+            if base.links:
+                nt.links.new(base.links[0].from_socket, socks['A_Color'])
+            else:
+                socks['A_Color'].default_value = tuple(base.default_value)
+            nt.links.new(k.outputs[0], socks['B_Color'])
+            nt.links.new(next(o for o in mul.outputs if o.identifier == 'Result_Color'), base)
+            self._classic_specular(nt, n, lp)
+
+    def _classic_specular(self, nt, n, lp):
+        """Replace Principled's specular with LightWave's highlight."""
+        spec_in = n.inputs['Specular IOR Level']
+        spec = spec_in.links[0].from_socket if spec_in.links else float(spec_in.default_value)
+        if not spec_in.links and spec <= 0.0:
+            return
+        alpha, strength = classic_highlight(n.get('lw_gloss', 0.4))
+        x, y = n.location
+        gl = nt.nodes.new('ShaderNodeBsdfGlossy')
+        gl.label = 'LW specular'
+        gl.location = (x, y - 700)
+        gl.distribution = 'GGX'
+        gl.inputs['Roughness'].default_value = math.sqrt(alpha)
+        self.has_classic_specular = True
+        amt = nt.nodes.new('ShaderNodeMath')
+        amt.operation = 'MULTIPLY'
+        amt.use_clamp = False
+        amt.location = (x - 250, y - 700)
+        if not isinstance(spec, float):
+            # a textured specular channel can stack past 100%
+            clamp = nt.nodes.new('ShaderNodeClamp')
+            clamp.location = (x - 450, y - 700)
+            nt.links.new(spec, clamp.inputs['Value'])
+            spec = clamp.outputs[0]
+        else:
+            spec = min(1.0, spec)
+        if isinstance(spec, float):
+            amt.inputs[0].default_value = spec
+        else:
+            nt.links.new(spec, amt.inputs[0])
+        amt.inputs[1].default_value = strength
+        # no highlight on diffuse (radiosity) bounces
+        off = nt.nodes.new('ShaderNodeMath')
+        off.operation = 'SUBTRACT'
+        off.location = (x - 450, y - 850)
+        off.inputs[0].default_value = 1.0
+        nt.links.new(lp.outputs['Is Diffuse Ray'], off.inputs[1])
+        amt2 = nt.nodes.new('ShaderNodeMath')
+        amt2.operation = 'MULTIPLY'
+        amt2.location = (x - 100, y - 850)
+        nt.links.new(amt.outputs[0], amt2.inputs[0])
+        nt.links.new(off.outputs[0], amt2.inputs[1])
+        nt.links.new(amt2.outputs[0], gl.inputs['Color'])
+        for l in list(spec_in.links):
+            nt.links.remove(l)
+        spec_in.default_value = 0.0
+        out = n.outputs[0]
+        targets = [l.to_socket for l in out.links]
+        add = nt.nodes.new('ShaderNodeAddShader')
+        add.location = (x + 300, y - 300)
+        nt.links.new(out, add.inputs[0])
+        nt.links.new(gl.outputs[0], add.inputs[1])
+        for t in targets:
+            nt.links.new(add.outputs[0], t)
 
     def _add_ambient(self, nt, out):
         """Surface colour (already scaled by diffuse) times the ambient
@@ -515,6 +620,7 @@ class MaterialBuilder:
                 if tr:
                     n.inputs['Transmission Weight'].default_value = tr
             elif s == 'Standard':
+                n['lw_classic_diffuse'] = True
                 col = v.get('Color', (0.8, 0.8, 0.8))
                 _set_default(n.inputs['Base Color'], col, None)
                 diff = v.get('Diffuse', 1.0)
@@ -522,6 +628,7 @@ class MaterialBuilder:
                     n.inputs['Base Color'].default_value = (
                         col[0] * diff, col[1] * diff, col[2] * diff, 1.0)
                 gl = v.get('Glossiness', 0.4)
+                n['lw_gloss'] = float(gl) if isinstance(gl, (int, float)) else 0.4
                 n.inputs['Roughness'].default_value = max(0.0, 1.0 - gl)
                 n.inputs['Specular IOR Level'].default_value = v.get('Specular', 0.0)
                 n.inputs['Metallic'].default_value = v.get('Reflection', 0.0)
@@ -746,12 +853,14 @@ class MaterialBuilder:
     # -- classic surfaces
     def _build_legacy(self, nt, out, surf, obj_dir):
         n = nt.nodes.new('ShaderNodeBsdfPrincipled')
+        n['lw_classic_diffuse'] = True
         n.location = (200, 0)
         L = surf.legacy
         col = L.get('COLR', (0.8, 0.8, 0.8))
         diff = L.get('DIFF', 1.0)
         n.inputs['Base Color'].default_value = (col[0] * diff, col[1] * diff, col[2] * diff, 1)
         n.inputs['Specular IOR Level'].default_value = min(1.0, L.get('SPEC', 0.0))
+        n['lw_gloss'] = float(L.get('GLOS', 0.4))
         n.inputs['Roughness'].default_value = 1.0 - L.get('GLOS', 0.4)
         n.inputs['Metallic'].default_value = L.get('REFL', 0.0)
         if L.get('TRAN'):
@@ -780,6 +889,26 @@ class MaterialBuilder:
         ls.build(base, stack)
         if ls.used_position:
             self.uses_position = True
+        self.weight_maps |= ls.weight_maps
+
+
+def classic_highlight(gloss):
+    """(GGX alpha, colour scale) of a Glossy BSDF matching LightWave's
+    classic/Standard highlight at this glossiness.
+
+    Measured on LightWave 2018+ renders (dev/make_std_test.py): the
+    highlight falls off like cos(theta)^n of the half-angle, with n = 20 at
+    10% glossiness and ~580 at 40%, and peaks at 1.8 and ~24 x specular x
+    light. The GGX lobe gets the same half-width and the same peak (a GGX
+    peak is colour / (4 pi alpha^2))."""
+    # measured between 10% and 40%; below 10% the fit is not extrapolated
+    g = min(1.0, max(0.1, float(gloss)))
+    n = 2.0 ** (16.2 * g + 2.7)
+    th = math.acos(0.5 ** (1.0 / n))                 # half-maximum angle
+    c4 = math.cos(th) ** 4
+    a2 = math.tan(th) ** 2 / max(1e-9, math.sqrt(2.0 / c4) - 1.0)
+    peak = 1.79 * math.exp(8.63 * (g - 0.1))
+    return math.sqrt(a2), 4.0 * math.pi * a2 * peak
 
 
 def _set_default(sock, val, conv):

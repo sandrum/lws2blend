@@ -15,8 +15,11 @@ string; the lowest ordinal is the top of the list). Supported layers:
   spherical projections fall back to cubic.
 * Turbulence / Fractal Noise (and other noise-like procedurals) as Blender
   noise, with the layer's texture value (colour or level).
+* Gradients driven by a weight map, slope or incidence angle (the weight
+  map ones are how artists paint where grime may go), through a colour
+  ramp over the gradient's range. Other gradient inputs are skipped.
 * Blending: normal, additive, subtractive, multiply, difference, and alpha
-  (a layer that masks the one above it). Gradients are not converted.
+  (a layer that masks the one above it).
 
 Texture coordinates come from the mesh attribute ``lw_position``: each
 point's original LightWave object-space position (Blender axis order), so
@@ -26,6 +29,7 @@ import math
 import struct
 
 POSITION_ATTR = 'lw_position'
+WEIGHT_ATTR = 'lw_wmap:'          # + weight map name
 
 # LWO2 channel id -> channel name used everywhere here
 CHANNELS = {'COLR': 'Color', 'DIFF': 'Diffuse', 'SPEC': 'Specular',
@@ -43,7 +47,9 @@ def new_layer(kind, channel):
             'projection': UV, 'axis': 0, 'image': None, 'uv': None,
             'wrap': (1, 1), 'center': (0.0, 0.0, 0.0), 'size': (1.0, 1.0, 1.0),
             'rotation': (0.0, 0.0, 0.0), 'func': None, 'func_data': b'',
-            'value': None, 'amplitude': 1.0}
+            'value': None, 'amplitude': 1.0,
+            'grad_input': None, 'grad_item': None, 'grad_range': (0.0, 1.0),
+            'grad_keys': [], 'grad_interp': []}
 
 
 def _ord(data):
@@ -90,6 +96,19 @@ def _apply_field(layer, cid, v, clips):
         _func(layer, v)
     elif cid == 'TAMP':
         layer['amplitude'] = _floats(v, 1)[0]
+    elif cid == 'PNAM':
+        layer['grad_input'] = _s0(v)
+    elif cid == 'INAM':
+        layer['grad_item'] = _s0(v)
+    elif cid == 'GRST':
+        layer['grad_range'] = (_floats(v, 1)[0], layer['grad_range'][1])
+    elif cid == 'GREN':
+        layer['grad_range'] = (layer['grad_range'][0], _floats(v, 1)[0])
+    elif cid == 'FKEY':
+        n = len(v) // 20
+        layer['grad_keys'] = [struct.unpack('>5f', v[20 * k:20 * k + 20]) for k in range(n)]
+    elif cid == 'IKEY':
+        layer['grad_interp'] = list(struct.unpack('>' + 'H' * (len(v) // 2), v[:len(v) // 2 * 2]))
 
 
 def _apply_header(layer, cid, v):
@@ -226,6 +245,7 @@ class LayerStack:
         self.obj_dir = obj_dir
         self.y = 400
         self.used_position = False
+        self.weight_maps = set()
         self._pos = None
 
     # -- helpers -------------------------------------------------------
@@ -372,8 +392,75 @@ class LayerStack:
             v = layer['value'] or (1.0,)
             const = (v + (v[0], v[0]))[:3] if want_rgb else v[0]
             return const, self.math('MULTIPLY', noise, op)
+        if layer['type'] == 'GRAD':
+            res = self.gradient(layer)
+            if res is None:
+                return None
+            col, a = res
+            val = col if want_rgb else self._bw(col)
+            if layer['negative']:
+                if want_rgb:
+                    inv = self.node('ShaderNodeInvert', -400)
+                    self.link(val, inv.inputs['Color'])
+                    val = inv.outputs['Color']
+                else:
+                    val = self.math('SUBTRACT', 1.0, val)
+            return val, self.math('MULTIPLY', a, op)
         self.b.unsupported.add(f"{layer['type'].lower()} texture layers")
         return None
+
+    def gradient(self, layer):
+        """(colour socket, alpha socket) of a gradient layer, or None."""
+        inp = layer['grad_input'] or ''
+        keys = layer['grad_keys']
+        if not keys:
+            return None
+        if inp == 'Weight Map' and layer['grad_item'] and layer['grad_item'] != '(none)':
+            a = self.node('ShaderNodeAttribute', -1300)
+            a.attribute_type = 'GEOMETRY'
+            a.attribute_name = WEIGHT_ATTR + layer['grad_item']
+            self.weight_maps.add(layer['grad_item'])
+            x = a.outputs['Fac']
+        elif inp == 'Weight Map':
+            x = 0.0                       # no map picked: weight 0 everywhere
+        elif inp in ('Slope', 'Incidence Angle'):
+            geo = self.node('ShaderNodeNewGeometry', -1450)
+            dot = self.node('ShaderNodeVectorMath', -1300)
+            dot.operation = 'DOT_PRODUCT'
+            self.link(geo.outputs['Normal'], dot.inputs[0])
+            if inp == 'Slope':
+                dot.inputs[1].default_value = (0.0, 0.0, 1.0)
+            else:
+                self.link(geo.outputs['Incoming'], dot.inputs[1])
+            ab = self.math('ABSOLUTE', dot.outputs['Value'], 0.0)
+            x = self.math('MULTIPLY', self.math('ARCCOSINE', ab, 0.0), 180.0 / math.pi)
+        else:
+            self.b.unsupported.add(f'gradient input {inp!r}')
+            return None
+        lo, hi = layer['grad_range']
+        span = (hi - lo) or 1.0
+        if isinstance(x, (int, float)):
+            fac = (x - lo) / span
+        else:
+            fac = self.math('DIVIDE', self.math('SUBTRACT', x, lo), span)
+        ramp = self.node('ShaderNodeValToRGB', -1000)
+        cr = ramp.color_ramp
+        interp = layer['grad_interp']
+        cr.interpolation = 'CONSTANT' if interp and all(i == 2 for i in interp) else (
+            'EASE' if interp and all(i == 1 for i in interp) else 'LINEAR')
+        pts = sorted(((k[0] - lo) / span, k[1:]) for k in keys)
+        while len(cr.elements) < len(pts):
+            cr.elements.new(0.5)
+        for el, (pos, rgba) in zip(cr.elements, pts):
+            el.position = min(1.0, max(0.0, pos))
+            el.color = rgba
+        for el in list(cr.elements)[len(pts):]:
+            cr.elements.remove(el)
+        if isinstance(fac, float):
+            ramp.inputs['Fac'].default_value = fac
+        else:
+            self.link(fac, ramp.inputs['Fac'])
+        return ramp.outputs['Color'], ramp.outputs['Alpha']
 
     def noise(self, layer):
         name = (layer['func'] or '').lower()

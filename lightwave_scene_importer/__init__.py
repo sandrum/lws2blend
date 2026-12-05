@@ -58,7 +58,8 @@ class IMPORT_SCENE_OT_lws(bpy.types.Operator, ImportHelper):
         name="Match LightWave Color Space", default=True,
         description="Use the scene's colour-space settings: linear 8-bit images "
                     "are read as non-colour data, and linear output uses the Raw "
-                    "view transform")
+                    "view transform. Standard and classic surfaces get LightWave's "
+                    "diffuse brightness (pi times a physical diffuse)")
     solve_object_ik: BoolProperty(
         name="Solve Object IK", default=False,
         description="Pull object IK chains (items with a Goal Object) onto their "

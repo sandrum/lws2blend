@@ -278,3 +278,25 @@ def test_static_channels_of_partly_animated_items(tmp_path):
     # LightWave pixel aspect is width / height; Blender keeps both >= 1
     assert abs(sc.render.pixel_aspect_x - 1.0667) < 1e-4
     assert sc.render.pixel_aspect_y == 1.0
+
+
+def test_classic_diffuse_is_lightwave_bright(legacy_dir):
+    """Classic/Standard surfaces: pi x diffuse on camera rays (1 on diffuse
+    bounces) and LightWave's highlight; physical with colour matching off."""
+    from lightwave_scene_importer import build_blender
+    scene = str(legacy_dir / 'Scenes' / 'old.lws')
+
+    def material(name, **kw):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        build_blender.import_lws(scene, **kw)
+        return next(m for m in bpy.data.materials if m.name.startswith(name))
+
+    plain = material('Glow', match_color=False)
+    assert not any(n.label == 'LW diffuse (x pi)' for n in plain.node_tree.nodes)
+    for name in ('Glow', 'Body'):
+        mat = material(name)
+        nodes = mat.node_tree.nodes
+        mix = next(n for n in nodes if n.label == 'LW diffuse (x pi)')
+        bsdf = next(n for n in nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled')
+        assert bsdf.inputs['Base Color'].links[0].from_node == mix
+        assert any(n.bl_idname == 'ShaderNodeLightPath' for n in nodes)

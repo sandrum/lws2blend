@@ -171,10 +171,13 @@ Approximated or not converted yet:
 - Object dissolve below 100%
 - Octane materials, Crumple and other procedural textures (approximated);
   noise procedurals are close but not identical to LightWave's
-- Gradient texture layers; cylindrical and spherical image projections
-  (shown as cubic)
-- Standard-node surfaces render darker than LightWave (about half as
-  bright in one test scene); Principled BSDF surfaces match
+- Gradient layers with inputs other than weight map, slope or incidence
+  angle; shader layers inside surfaces; cylindrical and spherical image
+  projections (shown as cubic)
+- Standard/classic highlights are fitted between 10% and 40% glossiness;
+  heavily layered specular textures can still come out brighter than in
+  LightWave. In scenes made only of classic/Standard surfaces, other
+  objects don't show in reflections
 - Expressions, channel modifiers and motion plugins other than plain envelopes
 - IK uses Blender's solver, so long chains can settle slightly differently
   than in LightWave

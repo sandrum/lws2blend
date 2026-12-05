@@ -1,6 +1,22 @@
 # Changelog
 
 ## Unreleased
+- Standard-material and classic surfaces shade like LightWave 2018+,
+  measured with a calibration set (dev/make_std_test.py, four scenes, and
+  dev/compare_std_test.py):
+  - diffuse is pi times a physical diffuse for what the camera and
+    reflections see, while light bounced by radiosity stays physical
+    (direct light within 2%, bounce-only areas within about 8%);
+  - the specular highlight is LightWave's tight, strong Phong-like lobe
+    (width and peak fitted at 10% and 40% glossiness; within about 20% near
+    the peak), in place of Principled's specular;
+  - when every surface is classic/Standard, highlights see lights only,
+    as in LightWave: objects are hidden from glossy rays, and the backdrop
+    too when nothing uses Reflection.
+  Tied to *Match LightWave Color Space*.
+- Gradient texture layers driven by a weight map, slope or incidence angle
+  (weight-map gradients are how artists paint where grime and rust may go;
+  they were skipped, so the layers they mask applied everywhere).
 - Releases are versioned automatically: each push to main that changes the
   add-on publishes a release with the minor version raised (from v0.2.3 the
   next is v0.3.0). `tools/next_version.py` works the version out;
