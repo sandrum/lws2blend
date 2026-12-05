@@ -3,7 +3,7 @@
 [![Build](https://github.com/sandrum/lws2blend/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/sandrum/lws2blend/actions/workflows/build.yml)
 [![Latest release](https://img.shields.io/github/v/release/sandrum/lws2blend)](https://github.com/sandrum/lws2blend/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/sandrum/lws2blend/total)](https://github.com/sandrum/lws2blend/releases)
-[![Blender 4.2+](https://img.shields.io/badge/Blender-4.2%2B-E87D0D?logo=blender&logoColor=white)](https://www.blender.org/download/)
+[![Blender 4.4+](https://img.shields.io/badge/Blender-4.4%2B-E87D0D?logo=blender&logoColor=white)](https://www.blender.org/download/)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
 A Blender add-on that imports **LightWave 3D scenes (`.lws`)** together with
@@ -40,7 +40,7 @@ node graphs, lights, cameras and colour-space settings.
 
 ## Installation
 
-Requires **Blender 4.2 or later**.
+Requires **Blender 4.4 or later**.
 
 1. Download `lightwave_scene_importer-<version>.zip` from
    [Releases](../../releases), or build it yourself with

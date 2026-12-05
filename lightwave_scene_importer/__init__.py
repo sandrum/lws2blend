@@ -4,7 +4,7 @@ bl_info = {
     "name": "LightWave Scene Importer (.lws)",
     "author": "Ivan Sanchez",
     "version": (0, 2, 3),
-    "blender": (4, 2, 0),
+    "blender": (4, 4, 0),
     "location": "File > Import > LightWave Scene (.lws)",
     "description": "Imports LightWave scenes: layered LWO2/LWO3 objects, "
                    "hierarchy, pivots, animation, bones and IK, subpatches, "

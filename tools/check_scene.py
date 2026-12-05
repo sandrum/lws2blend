@@ -15,20 +15,23 @@ or unreadable, 2 on bad arguments. Needs Python 3.11+ and numpy; Blender
 isn't needed.
 """
 import argparse
-import importlib.util
+import importlib
 import os
 import sys
+import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = os.path.join(ROOT, 'lightwave_scene_importer')
 
 
 def _load(name):
-    # load single modules from the add-on (its package __init__ needs bpy)
-    spec = importlib.util.spec_from_file_location(f'lwsi_{name}', os.path.join(PKG, name + '.py'))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    # single modules from the add-on, in a bare package so their relative
+    # imports work (the package __init__ needs bpy)
+    if 'lwsi' not in sys.modules:
+        pkg = types.ModuleType('lwsi')
+        pkg.__path__ = [PKG]
+        sys.modules['lwsi'] = pkg
+    return importlib.import_module('lwsi.' + name)
 
 
 lws = _load('lws')

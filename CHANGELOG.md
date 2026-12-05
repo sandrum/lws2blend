@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- Packaging for extensions.blender.org: minimum Blender is now 4.4 (the
+  animation code uses the 4.4 Action API; 4.2/4.3 failed on animated
+  scenes), the manifest has website, tags and a maintainer contact, the zip
+  includes the GPL licence text, and the add-on no longer loads its own
+  modules by file path (the tools and tests load them as a package).
 - Standard-material and classic surfaces shade like LightWave 2018+,
   measured with a calibration set (dev/make_std_test.py, four scenes, and
   dev/compare_std_test.py):

@@ -1,4 +1,4 @@
-import importlib.util
+import importlib
 import os
 import subprocess
 import sys
@@ -11,16 +11,19 @@ PKG = os.path.join(ROOT, 'lightwave_scene_importer')
 
 
 def load(name):
-    """Load one add-on module without importing the package (which needs bpy)."""
+    """Load one add-on module without running the package __init__ (which
+    needs bpy): the modules go into a bare package, so their relative
+    imports work."""
     if 'bpy' not in sys.modules:
         try:
             import bpy  # noqa: F401
         except ImportError:
             sys.modules['bpy'] = types.ModuleType('bpy')
-    spec = importlib.util.spec_from_file_location(f'lwsi_{name}', os.path.join(PKG, name + '.py'))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    if 'lwsi' not in sys.modules:
+        pkg = types.ModuleType('lwsi')
+        pkg.__path__ = [PKG]
+        sys.modules['lwsi'] = pkg
+    return importlib.import_module('lwsi.' + name)
 
 
 @pytest.fixture(scope='session')

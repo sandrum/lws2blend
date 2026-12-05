@@ -110,6 +110,7 @@ def main():
                 full = os.path.join(dp, f)
                 z.write(full, os.path.relpath(full, ROOT))
         z.write(os.path.join(ROOT, 'README.md'), f'{PKG}/README.md')
+        z.write(os.path.join(ROOT, 'LICENSE'), f'{PKG}/LICENSE')
     print(out)
 
 
