@@ -27,10 +27,10 @@ class ContentResolver:
         cands = []
         if is_abs_lw_path(p):
             cands.append(p)
-            # drive-letter path from another machine: try its tail under root
-            parts = p.split('/')
-            for k in range(1, len(parts)):
-                cands.append(os.path.join(self.root, *parts[k:]))
+            # a path from another machine (drive letter or Amiga volume):
+            # try its tails under the content directory
+            for tail in path_tails(p):
+                cands.append(os.path.join(self.root, *tail.split('/')))
         else:
             cands.append(os.path.join(self.root, p))
         for c in cands:
@@ -65,6 +65,10 @@ def guess_content_dir(lws_path, sc):
     # say nothing about where the content directory is.
     paths = [it.path for it in sc.items if it.kind == 'object' and it.path
              and not is_abs_lw_path(it.path)]
+    if not paths:
+        # every path is absolute, e.g. Amiga scenes ("3D:Ship/Objects/Hull"):
+        # find the folder their tails resolve under
+        return _guess_from_absolute(lws_path, sc)
     # The folder (the scene's or a parent) where the most of them resolve
     # wins, the nearest one on a tie, so a few missing files don't hide it.
     paths = paths[:20]
@@ -83,9 +87,44 @@ def guess_content_dir(lws_path, sc):
     return best
 
 
+def _guess_from_absolute(lws_path, sc):
+    paths = [it.path for it in sc.items if it.kind == 'object' and it.path][:20]
+    d = os.path.dirname(os.path.abspath(lws_path))
+    best, best_n = d, 0
+    while paths:
+        if any(os.path.isfile(p.replace('\\', '/')) for p in paths[:1]):
+            break                       # the paths are valid here as they are
+        n = sum(any(os.path.isfile(os.path.join(d, t)) for t in path_tails(p)) for p in paths)
+        if n > best_n:
+            best, best_n = d, n
+            if n == len(paths):
+                break
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return best
+
+
 def is_abs_lw_path(p):
+    """A path that does not depend on the content directory: Unix, Windows
+    drive ("C:..."), or an Amiga volume ("3D:Objects/x", "Work:...")."""
     p = p.replace('\\', '/')
-    return p.startswith('/') or (len(p) > 1 and p[1] == ':')
+    if p.startswith('/'):
+        return True
+    colon = p.find(':')
+    return colon > 0 and '/' not in p[:colon]
+
+
+def path_tails(p):
+    """The parts of an absolute path that may still be valid under another
+    root: everything after the drive or volume, then after each folder."""
+    p = p.replace('\\', '/')
+    colon = p.find(':')
+    if colon > 0 and '/' not in p[:colon]:
+        p = p[colon + 1:]
+    parts = [x for x in p.split('/') if x]
+    return ['/'.join(parts[k:]) for k in range(len(parts))]
 
 
 def image_world_paths(sc):

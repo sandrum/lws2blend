@@ -25,18 +25,18 @@ node graphs, lights, cameras and colour-space settings.
 
 | Area | What's converted |
 |---|---|
-| **Objects** | LWO2 and LWO3; every layer as its own object with its pivot; repeated loads of the same layer share one mesh |
+| **Objects** | LWOB (LightWave 5 and the Amiga), LWO2 and LWO3; every layer as its own object with its pivot; repeated loads of the same layer share one mesh |
 | **Geometry** | UV maps (including per-polygon UVs), LightWave custom normals, morph maps as shape keys, per-surface smoothing angle, double-sided surfaces |
 | **Subpatches** | Subdivision Surface modifier at the scene's subpatch levels; in mixed layers only the subpatch faces are subdivided |
 | **Hierarchy & motion** | Parenting, item pivots as object origins, animation baked with LightWave's own TCB / Hermite / Bezier / Linear / Stepped envelope math and pre/post behaviours; channel values stay identical to LightWave's |
 | **Bones & IK** | One armature per boned object; LightWave bone weights (inverse-distance falloff, limited bones, strength, weight maps); IK goals and anchors as Blender IK constraints, so the IK stays live |
-| **Materials** | LWO3 node surfaces (Principled BSDF, Standard, Conductor, Dielectric, Image, Gradient, Incidence, Vertex Color) and LWO2 classic surfaces; classic texture layers (on classic surfaces and inside Standard nodes) with UV, planar and cubic image projection, Turbulence / Fractal Noise, opacity and blending modes |
+| **Materials** | LWO3 node surfaces (Principled BSDF, Standard, Conductor, Dielectric, Image, Gradient, Incidence, Vertex Color) and LWO2 classic surfaces; classic texture layers (on classic surfaces and inside Standard nodes) with UV, planar, cylindrical, spherical and cubic image projection (with repeats), Turbulence / Fractal Noise, opacity and blending modes |
 | **Textures** | Found by their stored path, then by file name anywhere in the content folder, so moved files and textures shared between projects still resolve |
 | **Cameras** | Zoom factor and aperture, resolution, depth of field; target items become Track To constraints |
 | **Lights** | Distant, point, spot, area and linear lights with colour, intensity, cone and soft edge, and shadows on or off; LightWave falloff modes (off, linear, inverse distance, inverse distance²) via Cycles light nodes |
 | **Environment & GI** | Backdrop colour and Image World (orientation and colour space as in LightWave); radiosity and bounce limits become Cycles light paths; disabled plugins are respected |
 | **Scene** | Frame range and fps; posed at the scene's current frame, the frame LightWave's *Render Current Frame* (F9) renders; inactive items hidden from render; LightWave colour-space settings |
-| **File versions** | Scenes from LightWave 6 onward, both with item IDs (9.6+) and without them (6–9) |
+| **File versions** | Scenes from LightWave 5 onward, Amiga included: LightWave 5 scenes and objects, Amiga volume paths (`3D:Ship/Objects/Hull`), files with no extension (turn off the file browser's filter to pick such a scene) and Amiga IFF (ILBM) textures; LightWave 6+ scenes with or without item IDs |
 
 ## Installation
 
@@ -172,8 +172,7 @@ Approximated or not converted yet:
 - Octane materials, Crumple and other procedural textures (approximated);
   noise procedurals are close but not identical to LightWave's
 - Gradient layers with inputs other than weight map, slope or incidence
-  angle; shader layers inside surfaces; cylindrical and spherical image
-  projections (shown as cubic)
+  angle; shader layers inside surfaces; front projection (shown as cubic)
 - Standard/classic highlights are fitted between 10% and 40% glossiness;
   heavily layered specular textures can still come out brighter than in
   LightWave. In scenes made only of classic/Standard surfaces, other
@@ -183,7 +182,9 @@ Approximated or not converted yet:
   than in LightWave
 - Object IK can't reproduce LightWave's partly solved poses; it is off by
   default and, when on, reaches the goals fully
-- LightWave 5 scenes (LWSC 1–2)
+- LightWave 5: frame-size presets other than square pixels are best
+  guesses; old plugins and procedural textures (Grid, Wood, Fractal Bumps)
+  are skipped or approximated
 
 ## Development
 
@@ -200,6 +201,9 @@ lightwave_scene_importer/   the add-on
   __init__.py               import operator and options
   lws.py                    scene reader and LightWave envelope evaluator
   lwo3.py                   LWO2/LWO3 object reader
+  lwob.py                   LWOB (LightWave 5) object and surface reader
+  lwsc1.py                  rewrites LightWave 5 scenes as version 3 for lws.py
+  ilbm.py                   Amiga IFF ILBM image decoder
   content.py                finds the content directory, objects and images
   build_blender.py          builds the Blender scene (axes, pivots, hierarchy, motion)
   bones.py                  armatures, LightWave bone weights, IK

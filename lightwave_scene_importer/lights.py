@@ -267,6 +267,11 @@ def setup_render(scene, sc, log=print):
     cy.transmission_bounces = refr
     cy.transparent_max_bounces = max(cy.transparent_max_bounces, refr)
     cy.max_bounces = max(diffuse, refl, refr, 1)
+    if not gi and scene.world is not None:
+        # Without radiosity LightWave's backdrop lights nothing (ambient
+        # light stands in for it); Cycles would still light surfaces with
+        # the world directly, even with no diffuse bounces.
+        scene.world.cycles_visibility.diffuse = False
     if gi and get('RadiosityIntensity', 1.0) != 1.0:
         log(f"  radiosity intensity {get('RadiosityIntensity', 1.0)} not converted")
     log(f'  Cycles light paths: diffuse {diffuse}, glossy {refl}, transmission {refr}'

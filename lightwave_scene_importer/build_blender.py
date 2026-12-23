@@ -342,8 +342,12 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
     if not content_dir:
         content_dir = guess_content_dir(lws_path, sc)
     resolver = ContentResolver(content_dir)
+    # Scenes from before LightWave's colour management (no ColorSpace lines,
+    # LightWave 11 and older) render without any colour conversion: 8-bit
+    # images and the output are taken as they are, i.e. linear.
+    cs_default = [['"sRGB"']] if _has_color_spaces(sc) else [['"Linear"']]
     cs8 = (sc.settings.get('ColorSpace8BitFiles') or _find_prop(sc, 'ColorSpace8BitFiles')
-           or [['"sRGB"']])[0][0].strip('"')
+           or cs_default)[0][0].strip('"')
     ambient = _ambient_light(sc) if import_lights else None
     if ambient:
         _log(f'  ambient light {tuple(round(a, 3) for a in ambient)} added to surfaces')
@@ -566,7 +570,7 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
 
     if match_color:
         out_cs = (sc.settings.get('ColorSpaceOutput') or _find_prop(sc, 'ColorSpaceOutput')
-                  or [['"sRGB"']])[0][0].strip('"')
+                  or ([['"sRGB"']] if _has_color_spaces(sc) else [['"Linear"']]))[0][0].strip('"')
         try:
             scene.view_settings.view_transform = 'Raw' if out_cs.lower() == 'linear' else 'Standard'
             scene.view_settings.look = 'None'
@@ -607,7 +611,16 @@ def _classic_glossy_visibility(scene, coll, log):
         if ob.type == 'MESH':
             ob.visible_glossy = False
     w = scene.world
-    if not reflects and w and w.node_tree:
+    _classic_backdrop_light(w)
+    # LightWave's specular highlight sees lights only. Cycles' glossy lobe
+    # would also pick up the backdrop, which washes out dark and shiny
+    # surfaces (a black, 100% specular part came out mid grey). Reflections
+    # of a plain backdrop are faint, so hide it from glossy rays unless the
+    # surfaces reflect an image environment, where the reflection matters.
+    image_env = bool(w and w.node_tree and any(
+        n.bl_idname == 'ShaderNodeTexEnvironment' and n.image for n in w.node_tree.nodes))
+    hide_backdrop = not (reflects and image_env)
+    if hide_backdrop and w and w.node_tree:
         nt = w.node_tree
         out = next((n for n in nt.nodes if n.bl_idname == 'ShaderNodeOutputWorld'), None)
         if out and out.inputs['Surface'].links:
@@ -618,7 +631,34 @@ def _classic_glossy_visibility(scene, coll, log):
             nt.links.new(src, mix.inputs[1])
             nt.links.new(mix.outputs[0], out.inputs['Surface'])
     log('  classic surfaces: highlights see lights only'
-        + ('' if reflects else ' (no reflective surfaces: backdrop hidden from them too)'))
+        + (' (backdrop hidden from them too)' if hide_backdrop else ''))
+
+
+def _classic_backdrop_light(w):
+    """Classic diffuse is scaled by pi for lights (see materials), but the
+    backdrop lights surfaces physically in LightWave radiosity. So the
+    backdrop is 1/pi as bright to diffuse rays, and unchanged to the camera
+    and to reflections."""
+    if not (w and w.node_tree):
+        return
+    nt = w.node_tree
+    out = next((n for n in nt.nodes if n.bl_idname == 'ShaderNodeOutputWorld'), None)
+    if not (out and out.inputs['Surface'].links):
+        return
+    src = out.inputs['Surface'].links[0].from_socket
+    dim = nt.nodes.new('ShaderNodeMixShader')
+    dim.inputs['Fac'].default_value = 1.0 - 1.0 / math.pi
+    nt.links.new(src, dim.inputs[1])                   # second input empty: black
+    lp = nt.nodes.new('ShaderNodeLightPath')
+    keep = nt.nodes.new('ShaderNodeMath')
+    keep.operation = 'MAXIMUM'
+    nt.links.new(lp.outputs['Is Camera Ray'], keep.inputs[0])
+    nt.links.new(lp.outputs['Is Glossy Ray'], keep.inputs[1])
+    mix = nt.nodes.new('ShaderNodeMixShader')
+    nt.links.new(keep.outputs[0], mix.inputs['Fac'])
+    nt.links.new(dim.outputs[0], mix.inputs[1])
+    nt.links.new(src, mix.inputs[2])
+    nt.links.new(mix.outputs[0], out.inputs['Surface'])
 
 
 def _ambient_light(sc):
@@ -637,6 +677,13 @@ def _ambient_light(sc):
     if col and max(col) > 1.0:                  # LW 5 style 0-255 colours
         col = [c / 255.0 for c in col]
     return tuple(c * inten for c in col)
+
+
+def _has_color_spaces(sc):
+    """True if the scene stores colour space settings (LightWave 2015+)."""
+    if any(k.startswith('ColorSpace') for k in sc.settings):
+        return True
+    return any(k.startswith('ColorSpace') for it in sc.items for k in it.props)
 
 
 def _find_prop(sc, key):

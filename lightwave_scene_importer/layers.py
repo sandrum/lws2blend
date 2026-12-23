@@ -11,8 +11,8 @@ Layers are evaluated bottom to top (LightWave sorts them by their ordinal
 string; the lowest ordinal is the top of the list). Supported layers:
 
 * Image maps with UV, planar or cubic projection, using LightWave's texture
-  centre / size / rotation measured in object coordinates. Cylindrical and
-  spherical projections fall back to cubic.
+  centre / size / rotation measured in object coordinates, and planar,
+  cylindrical, spherical and cubic projections.
 * Turbulence / Fractal Noise (and other noise-like procedurals) as Blender
   noise, with the layer's texture value (colour or level).
 * Gradients driven by a weight map, slope or incidence angle (the weight
@@ -45,7 +45,7 @@ def new_layer(kind, channel):
     return {'type': kind, 'channel': channel, 'ordinal': b'', 'enabled': True,
             'opacity': 1.0, 'blend': 0, 'negative': False,
             'projection': UV, 'axis': 0, 'image': None, 'uv': None,
-            'wrap': (1, 1), 'center': (0.0, 0.0, 0.0), 'size': (1.0, 1.0, 1.0),
+            'wrap': (1, 1), 'repeat': (1.0, 1.0), 'center': (0.0, 0.0, 0.0), 'size': (1.0, 1.0, 1.0),
             'rotation': (0.0, 0.0, 0.0), 'func': None, 'func_data': b'',
             'value': None, 'amplitude': 1.0,
             'grad_input': None, 'grad_item': None, 'grad_range': (0.0, 1.0),
@@ -90,6 +90,10 @@ def _apply_field(layer, cid, v, clips):
         layer['uv'] = _s0(v)
     elif cid == 'WRAP':
         layer['wrap'] = struct.unpack('>HH', v[:4])
+    elif cid == 'WRPW':                 # spherical/cylindrical repeats
+        layer['repeat'] = (_floats(v, 1)[0], layer['repeat'][1])
+    elif cid == 'WRPH':
+        layer['repeat'] = (layer['repeat'][0], _floats(v, 1)[0])
     elif cid == 'VALU':
         layer['value'] = _floats(v, 3)
     elif cid == 'FUNC':
@@ -346,8 +350,11 @@ class LayerStack:
             self.link(add_t, comb.inputs['Y'])
             self.link(comb.outputs[0], tex.inputs['Vector'])
             return
+        if proj in (SPHERICAL, CYLINDRICAL):
+            self.wrapped_coords(layer, ts, tex, proj)
+            return
         if proj != CUBIC:
-            self.b.unsupported.add('cylindrical/spherical image projection (shown as cubic)')
+            self.b.unsupported.add('front image projection (shown as cubic)')
         off = self.node('ShaderNodeVectorMath', -850)
         off.operation = 'ADD'
         self.link(ts, off.inputs[0])
@@ -355,6 +362,42 @@ class LayerStack:
         self.link(off.outputs[0], tex.inputs['Vector'])
         tex.projection = 'BOX'
         tex.projection_blend = 0.0
+
+    def wrapped_coords(self, layer, ts, tex, proj):
+        """Spherical and cylindrical projections, as in the LightWave SDK:
+        longitude around the axis is u; latitude (spherical) or the
+        position along the axis (cylindrical) is v."""
+        sep = self.node('ShaderNodeSeparateXYZ', -950)
+        self.link(ts, sep.inputs[0])
+        lx, ly, lz = sep.outputs['X'], sep.outputs['Z'], sep.outputs['Y']
+        neg = lambda v: self.math('MULTIPLY', v, -1.0)
+        axis = layer['axis']
+        if axis == 0:                       # (x', y', z') with y' along the axis
+            xp, yp, zp = lz, lx, neg(ly)
+        elif axis == 1:
+            xp, yp, zp = neg(lx), ly, lz
+        else:
+            xp, yp, zp = neg(lx), lz, neg(ly)
+        # heading = -atan2(x', z'); u = 1 - heading / 2pi (wrapped by repeat)
+        heading = neg(self.math('ARCTAN2', xp, zp))
+        u = self.math('SUBTRACT', 1.0, self.math('DIVIDE', heading, 2 * math.pi))
+        if proj == SPHERICAL:
+            r = self.math('SQRT', self.math('ADD', self.math('MULTIPLY', xp, xp),
+                                            self.math('MULTIPLY', zp, zp)), 0.0)
+            lat = self.math('ARCTAN2', yp, r)
+            v = self.math('ADD', self.math('DIVIDE', lat, math.pi), 0.5)
+        else:
+            v = self.math('ADD', yp, 0.5)
+        rw, rh = layer.get('repeat', (1.0, 1.0))
+        if rw and rw != 1.0:
+            u = self.math('MULTIPLY', u, rw)
+        if rh and rh != 1.0:
+            v = self.math('MULTIPLY', v, rh)
+        comb = self.node('ShaderNodeCombineXYZ', -700)
+        self.link(u, comb.inputs['X'])
+        self.link(v, comb.inputs['Y'])
+        self.link(comb.outputs[0], tex.inputs['Vector'])
+        tex.extension = 'REPEAT'
 
     # -- one layer -> (value, alpha) ---------------------------------------
     def layer_value(self, layer, want_rgb):

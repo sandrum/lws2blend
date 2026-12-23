@@ -80,6 +80,6 @@ def test_image_world_image_and_content_dir_hint(content, capsys):
 
 
 def test_unreadable_scene(tmp_path):
-    (tmp_path / 'old5.lws').write_text('LWSC\n1\n')
-    rep = check_scene.Checker().check(str(tmp_path / 'old5.lws'))
+    (tmp_path / 'bad.lws').write_text('not a scene\n')
+    rep = check_scene.Checker().check(str(tmp_path / 'bad.lws'))
     assert rep['error']

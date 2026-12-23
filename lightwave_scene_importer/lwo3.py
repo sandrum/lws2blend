@@ -1,4 +1,4 @@
-"""Reader for LightWave LWO2/LWO3 object files.
+"""Reader for LightWave LWO2/LWO3 object files (LWOB is handed to lwob.py).
 
 Returns plain Python/numpy data so it can be used both inside Blender and
 in standalone tests. Coordinates are left in LightWave space (Y-up,
@@ -69,8 +69,11 @@ def _iter_chunks(b, start, end, size_bytes):
 def read_lwo(path):
     with open(path, 'rb') as f:
         b = f.read()
+    if b[:4] == b'FORM' and b[8:12] in (b'LWOB', b'LWLO'):
+        from .lwob import read_lwob          # LightWave 5 and earlier
+        return read_lwob(path)
     if b[:4] != b'FORM' or b[8:12] not in (b'LWO2', b'LWO3'):
-        raise ValueError(f'{path}: not an LWO2/LWO3 file')
+        raise ValueError(f'{path}: not a LightWave object file')
     obj = LWObject(path)
     obj.version = b[8:12].decode()
     lwo3 = obj.version == 'LWO3'

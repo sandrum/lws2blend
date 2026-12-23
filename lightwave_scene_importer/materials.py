@@ -13,7 +13,7 @@ import math
 import os
 import struct
 
-from . import layers
+from . import ilbm, layers
 
 try:
     import bpy
@@ -180,6 +180,31 @@ class LWNode:
         self.image = img
 
 
+def _load_image(full):
+    """A Blender image for a texture file. Amiga IFF ILBM images (Blender
+    can't read them) are decoded here and packed into the .blend."""
+    try:
+        with open(full, 'rb') as f:
+            head = f.read(12)
+    except OSError:
+        return None
+    if ilbm.is_ilbm(head):
+        try:
+            with open(full, 'rb') as f:
+                w, h, px = ilbm.decode(f.read())
+        except Exception:
+            return None
+        img = bpy.data.images.new(os.path.basename(full), w, h, alpha=True)
+        img.pixels.foreach_set((px[::-1].astype('float32') / 255.0).ravel())
+        img.filepath_raw = full
+        img.pack()
+        return img
+    try:
+        return bpy.data.images.load(full, check_existing=False)
+    except RuntimeError:
+        return None
+
+
 class LWSurface:
     def __init__(self, name):
         self.name = name
@@ -298,9 +323,12 @@ def _clips_lwo2(b, total):
 
 
 def read_surfaces(lwo_path):
-    """Return {surface name: LWSurface} for an LWO2 or LWO3 object."""
+    """Return {surface name: LWSurface} for an LWOB, LWO2 or LWO3 object."""
     with open(lwo_path, 'rb') as f:
         b = f.read()
+    if b[8:12] in (b'LWOB', b'LWLO'):
+        from .lwob import read_lwob_surfaces
+        return read_lwob_surfaces(lwo_path)
     total = 8 + struct.unpack('>I', b[4:8])[0]
     surfs = {}
     if b[8:12] == b'LWO2':
@@ -388,7 +416,10 @@ class MaterialBuilder:
             return None
         key = (full, data)
         if key not in self.images:
-            img = bpy.data.images.load(full, check_existing=False)
+            img = _load_image(full)
+            if img is None:
+                self.log(f'  unreadable image: {path}')
+                return None
             img.name = os.path.basename(full)
             img['lw_path'] = path
             try:
@@ -629,7 +660,8 @@ class MaterialBuilder:
                 n.inputs['IOR'].default_value = v.get('Refraction Index', 1.0) or 1.0
                 lumi = v.get('Luminosity', 0.0)
                 if lumi:
-                    n.inputs['Emission Color'].default_value = n.inputs['Base Color'].default_value
+                    # luminosity glows with the surface colour, not colour * diffuse
+                    _set_default(n.inputs['Emission Color'], col, None)
                     n.inputs['Emission Strength'].default_value = lumi
                 stack = layers.node_layers(lw.ndta, surf.clips, _find)
                 if stack:
@@ -860,7 +892,8 @@ class MaterialBuilder:
             n.inputs['Transmission Weight'].default_value = L['TRAN']
             n.inputs['IOR'].default_value = L.get('RIND', 1.0)
         if L.get('LUMI'):
-            n.inputs['Emission Color'].default_value = n.inputs['Base Color'].default_value
+            # luminosity glows with the surface colour, not colour * diffuse
+            n.inputs['Emission Color'].default_value = (col[0], col[1], col[2], 1)
             n.inputs['Emission Strength'].default_value = L['LUMI']
         nt.links.new(n.outputs[0], out.inputs['Surface'])
         stack = {}

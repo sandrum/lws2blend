@@ -1,4 +1,5 @@
-"""Reader for LightWave scene (.lws) files, version 3+ (LW 6 and later).
+"""Reader for LightWave scene (.lws) files: version 3+ (LW 6 and later),
+and LightWave 5 scenes through lwsc1.py.
 
 Produces Item records with motion envelopes and a few type-specific
 properties. Envelopes are evaluated with LightWave's own interpolation
@@ -290,9 +291,9 @@ def read_lws(path):
         version = int(lines[1].strip())
     except (IndexError, ValueError):
         version = 0
-    if version < 3:
-        raise ValueError(f'{path}: LightWave 5 (LWSC {version}) scenes are not supported; '
-                         'resave the scene in LightWave 6 or later')
+    if version < 3:                     # LightWave 5 and earlier
+        from .lwsc1 import upgrade
+        lines = upgrade(lines)
     sc = Scene()
     sc.version = version
     cur = None

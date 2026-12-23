@@ -77,10 +77,108 @@ def test_legacy_scene_without_ids(legacy_dir):
     assert sc.fps == 24
 
 
-def test_rejects_lightwave5(tmp_path):
-    import pytest
-    with pytest.raises(ValueError):
-        lws.read_lws(write(tmp_path, 'LWSC\n1\n'))
+LW5 = """LWSC
+1
+
+FirstFrame 1
+LastFrame 50
+FrameStep 1
+FramesPerSecond 25.000000
+
+AddNullObject Root
+ShowObject 7 7
+ObjectMotion (unnamed)
+  9
+  2
+  0 1 0 90 0 0 1 1 1
+  0 0 0 0 0
+  0 1 0 180 0 0 1 1 1
+  25 1 0 0 0
+EndBehavior 2
+PivotPoint 0 0.5 0
+
+LoadObject 3d:Ship/Objects/Hull
+ShowObject 7 7
+ObjectMotion (unnamed)
+  9
+  1
+  1 2 3 0 45 0 1 1 1
+  0 0 0 0 0
+EndBehavior 1
+ParentObject 1
+ObjDissolve 0.250000
+
+AddLight
+LightName Spot
+ShowLight 0 7
+LightMotion (unnamed)
+  9
+  1
+  0 5 0 0 90 0 1 1 1
+  0 0 0 0 0
+EndBehavior 1
+LightColor 255 128 0
+LgtIntensity (envelope)
+  1
+  2
+  0
+  0 0 0 0 0
+  2
+  25 0 0 0 0
+EndBehavior 1
+LightType 2
+ConeAngle 30.000000
+EdgeAngle 5.000000
+ShadowType 1
+
+ShowCamera 1 7
+CameraMotion (unnamed)
+  9
+  1
+  0 0 -10 0 0 0 1 1 1
+  0 0 0 0 0
+EndBehavior 1
+TargetObject 2
+ZoomFactor 3.200000
+Resolution 0
+PixelAspectRatio 2
+
+SolidBackdrop 1
+BackdropColor 51 102 255
+AmbientColor 255 255 255
+AmbIntensity 0.250000
+"""
+
+
+def test_lightwave5_scene(tmp_path):
+    sc = lws.read_lws(write(tmp_path, LW5))
+    assert sc.version == 1 and sc.fps == 25.0
+    kinds = [it.kind for it in sc.items]
+    assert kinds == ['null', 'object', 'light', 'camera']
+    root, hull, light, cam = sc.items
+    # motion: degrees -> radians, frames -> seconds, linear second key
+    assert math.isclose(root.channel_value(3, 0.0), math.pi / 2)
+    assert math.isclose(root.channel_value(3, 1.0), math.pi)
+    assert root.channels[3].keys[1].shape == 3
+    assert root.channels[3].post == 2                     # repeat
+    assert root.pivot == (0.0, 0.5, 0.0)
+    pos, rot, _ = hull.local_motion(0.0)
+    assert pos == (1.0, 2.0, 3.0) and math.isclose(rot[1], math.pi / 4)
+    assert hull.parent == root.id
+    assert hull.path == '3d:Ship/Objects/Hull'
+    assert hull.value('ObjectDissolve') == 0.25
+    # light: colours 0-255 -> 0-1, renamed and animated settings
+    assert [round(float(v), 3) for v in light.props['LightColor'][0]] == [1.0, 0.502, 0.0]
+    assert light.value('LightIntensity', 0.0) == 0.0
+    assert math.isclose(light.value('LightIntensity', 1.0), 2.0)
+    assert light.value('LightConeAngle') == 30.0
+    assert light.value('LightFalloffType', default=-1) == 0
+    # camera from the presets: Low resolution, square pixels
+    assert cam.props['FrameSize'] == [['320', '240']]
+    assert cam.value('ZoomFactor') == 3.2
+    assert lws.item_ref(cam.props['TargetItem'][0][0]) == hull.id
+    bd = [float(v) for v in (sc.settings.get('BackdropColor') or cam.props['BackdropColor'])[0]]
+    assert [round(v, 2) for v in bd] == [0.2, 0.4, 1.0]
 
 
 def test_plugin_enabled_flags(tmp_path):

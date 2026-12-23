@@ -1,6 +1,35 @@
 # Changelog
 
 ## Unreleased
+- LightWave 5 and Amiga content: LWOB objects (surfaces, per-channel
+  textures, patches, detail polygons), LightWave 5 scenes (motions in
+  degrees and frames, 0-255 colours, renamed keywords, 1-based parent and
+  target numbers, frame-size presets), Amiga volume paths such as
+  `3D:Ship/Objects/Hull`, objects without a file extension, and IFF ILBM
+  textures (indexed, Extra Half-Brite, HAM, 24-bit), decoded and packed into
+  the .blend. Checked on Aminet's LEGO TIE Fighter (against its Amiga
+  render) and Viper Mk2 scenes.
+- Cylindrical and spherical image projections, with width and height
+  repeats, instead of cubic.
+- Without radiosity the backdrop no longer lights surfaces; in scenes made
+  only of classic/Standard surfaces it is also hidden from highlights unless
+  they reflect an image environment. Shiny dark parts came out mid grey and
+  the LightWave 7-era car test was up to 2x too bright; now within about 20%.
+- Scenes from before LightWave's colour management (LightWave 11 and
+  older, with no ColorSpace settings) are treated as linear, as LightWave
+  renders them: 8-bit images are not converted and the output is not
+  gamma-corrected. They came out about twice as bright before (checked on
+  three LightWave 7-era car models rendered in LightWave 2019).
+- Luminous surfaces glow with their full surface colour; the glow was
+  dimmed by the Diffuse value (a 20%-diffuse eye with 100% luminosity came
+  out at a fifth of its brightness).
+- In all-classic scenes the backdrop lights surfaces at 1/pi of its
+  brightness (LightWave's radiosity treats the backdrop physically, while
+  classic diffuse is pi-scaled for lights); the camera and reflections
+  still see it at full brightness. A backdrop-lit demo scene went from 32%
+  too bright to 12%.
+- dev/make_demo_scene.py writes an original demo scene (a toy robot with
+  props) for comparing LightWave and Blender renders.
 - Packaging for extensions.blender.org: minimum Blender is now 4.4 (the
   animation code uses the 4.4 Action API; 4.2/4.3 failed on animated
   scenes), the manifest has website, tags and a maintainer contact, the zip

@@ -300,3 +300,78 @@ def test_classic_diffuse_is_lightwave_bright(legacy_dir):
         bsdf = next(n for n in nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled')
         assert bsdf.inputs['Base Color'].links[0].from_node == mix
         assert any(n.bl_idname == 'ShaderNodeLightPath' for n in nodes)
+
+
+def test_lightwave5_amiga_scene(tmp_path):
+    """A LightWave 5 scene with an LWOB object, an Amiga volume path and an
+    IFF texture imports like any other."""
+    import struct
+    from mathutils import Vector
+    from lightwave_scene_importer import build_blender
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from test_lwob import make_lwob, ilbm_file
+    root = tmp_path / 'Ship'
+    for d in ('Objects', 'Scenes', 'Images'):
+        (root / d).mkdir(parents=True)
+    (root / 'Objects' / 'Hull').write_bytes(make_lwob())
+    cmap = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+    img = ilbm_file(4, 1, 2, bytes([0b01010000, 0, 0b00110000, 0]), cmap)
+    for name in ('paint.iff', 'grid'):
+        (root / 'Images' / name).write_bytes(img)
+    scene = root / 'Scenes' / 'Flyby'
+    scene.write_text("""LWSC
+1
+
+FirstFrame 1
+LastFrame 25
+FramesPerSecond 25
+
+LoadObject Work:Ship/Objects/Hull
+ShowObject 7 7
+ObjectMotion (unnamed)
+  9
+  2
+  0 0 0 0 0 0 1 1 1
+  0 0 0 0 0
+  10 0 0 90 0 0 1 1 1
+  25 0 0 0 0
+EndBehavior 1
+
+AddLight
+LightName Sun
+LightMotion (unnamed)
+  9
+  1
+  0 10 0 0 90 0 1 1 1
+  0 0 0 0 0
+EndBehavior 1
+LightColor 255 255 255
+LgtIntensity 1.000000
+LightType 0
+
+ShowCamera 1 7
+CameraMotion (unnamed)
+  9
+  1
+  0 0 -10 0 0 0 1 1 1
+  0 0 0 0 0
+EndBehavior 1
+TargetObject 1
+ZoomFactor 3.200000
+Resolution 1
+PixelAspectRatio 2
+""")
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    build_blender.import_lws(str(scene))
+    sc = bpy.context.scene
+    assert (sc.render.resolution_x, sc.render.resolution_y) == (640, 480)
+    hull = next(o for o in bpy.data.objects if o.name.startswith('Hull'))
+    assert len(hull.data.polygons) == 2
+    sc.frame_set(25)
+    bpy.context.view_layer.update()
+    # LightWave x 10 -> Blender x 10; heading 90 degrees
+    assert (hull.matrix_world.translation - Vector((10, 0, 0))).length < 1e-4
+    paint = hull.data.materials[0]
+    imgs = [n.image for n in paint.node_tree.nodes if n.type == 'TEX_IMAGE']
+    assert imgs and all(i.packed_file for i in imgs)          # decoded IFF
+    assert imgs[0].size[:] == (4, 1)

@@ -24,7 +24,9 @@ class IMPORT_SCENE_OT_lws(bpy.types.Operator, ImportHelper):
     bl_options = {'REGISTER', 'UNDO'}
 
     filename_ext = ".lws"
-    filter_glob: StringProperty(default="*.lws", options={'HIDDEN'})
+    # .scn and no extension: LightWave 5 and Amiga scenes (turn the file
+    # browser's filter off to see files without an extension)
+    filter_glob: StringProperty(default="*.lws;*.scn", options={'HIDDEN'})
 
     content_dir: StringProperty(
         name="Content Directory",
