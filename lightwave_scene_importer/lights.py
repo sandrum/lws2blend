@@ -7,7 +7,7 @@ LightWave intensity of I gives irradiance I at:
   - any distance          (Falloff Off)
   - falling linearly to 0 at Range                (Linear)
   - I * Range / d         (Inverse Distance)
-  - I * Range^2 / d^2     (Inverse Distance Squared)
+  - I * Range^2 / d^2     (Inverse Distance Squared, and LightWave 2019's On)
 EEVEE ignores light node trees; those lights then fall off physically.
 """
 import math

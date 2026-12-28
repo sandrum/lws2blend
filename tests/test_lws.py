@@ -194,3 +194,31 @@ EndPlugin
     sc = lws.read_lws(write(tmp_path, text))
     assert ('EnvironmentHandler', 'SkyTracer2') in sc.settings['PluginDisabled']
     assert ('EnvironmentHandler', 'LW_ImageWorld') not in sc.settings['PluginDisabled']
+
+
+def _lights(version, *falloffs):
+    out = f'LWSC\n{version}\n\n'
+    for k, line in enumerate(falloffs):
+        out += f'AddLight 2000000{k}\nLightName L{k}\nLightType 1\n{line}\nLightRange 2\n\n'
+    return out
+
+
+def test_light_falloff_codes_depend_on_scene_version(tmp_path):
+    lines = [f'LightFalloffType {n}' for n in (0, 1, 2)] + ['']
+
+    def codes(version):
+        sc = lws.read_lws(write(tmp_path, _lights(version, *lines)))
+        return [it.value('LightFalloffType', default=None) for it in sc.items]
+    # LightWave 2019: off or on, and on is inverse distance squared (3)
+    assert codes(8) == [0, 3, 3, None]
+    # older: 1 linear, 2 inverse distance; a missing line stays missing
+    assert codes(5) == [0, 1, 2, None]
+    assert codes(3) == [0, 1, 2, None]
+
+
+def test_bone_limit_only_in_limited_mode(tmp_path):
+    def limit(mode):
+        text = MODERN.replace('NumLimitedBones 4', mode + 'NumLimitedBones 4')
+        return lws.bone_limit(lws.read_lws(write(tmp_path, text)).by_id['10000000'])
+    assert [limit(f'BoneMode {n}\n') for n in range(4)] == [0, 0, 0, 4]
+    assert limit('') == 4               # no mode given: keep the limit

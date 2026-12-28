@@ -14,7 +14,7 @@ It is not a mesh-only importer. It reconstructs the whole scene: the item
 hierarchy and pivots, animation curves, bones and IK, subpatches, surface
 node graphs, lights, cameras and colour-space settings.
 
-> **Status: alpha (v0.2).** Tested end to end on a production scene with
+> **Status: alpha (v0.6).** Tested end to end on a production scene with
 > 1,047 items, 999 object layers, a 30-bone IK rig, 106 node surfaces and
 > 213 textures. The Blender render's silhouette matches LightWave's alpha
 > pass at **0.995 IoU**, and overall brightness is within 1% of LightWave's

@@ -9,7 +9,7 @@ import math
 
 import bpy
 
-from .lws import item_ref
+from .lws import bone_limit, item_ref
 import numpy as np
 from mathutils import Matrix
 
@@ -90,11 +90,11 @@ def _falloff_exponent(kind):
 def compute_weights(owner_item, bones, layer, pivot):
     """Vertex weights per bone using LightWave's rules: weight-map bones use
     their map, other bones use strength / distance^falloff, limited to the N
-    strongest bones, normalized."""
+    strongest bones in Limited Bones mode, normalized."""
     pts = layer.points.astype(np.float64)
     n = len(pts)
     exp = _falloff_exponent(int(_f(owner_item, 'BoneFalloffType', 1)))
-    limit = int(_f(owner_item, 'NumLimitedBones', 0))
+    limit = bone_limit(owner_item)
     logw = np.full((len(bones), n), -np.inf)
     for k, b in enumerate(bones):
         if not b.active:

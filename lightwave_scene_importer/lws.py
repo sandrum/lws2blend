@@ -253,6 +253,26 @@ def item_ref(value):
         return None
 
 
+def bone_limit(item):
+    """How many bones may move one point of this object; 0 for no limit.
+    LightWave 2019 writes NumLimitedBones whatever the bone mode is, but only
+    uses it in Limited Bones mode (BoneMode 0 full, 1 full with morphed
+    positions, 2 faster, 3 limited)."""
+    if item.value('BoneMode', default=3) != 3:
+        return 0
+    return int(item.value('NumLimitedBones'))
+
+
+def _modern_falloff(sc):
+    """Scene version 8 (LightWave 2019) has only two light falloffs: off (0)
+    and on, which is inverse distance squared. Write it as the older code for
+    that, 3; in older scenes 1 is linear. Lights with no LightFalloffType
+    line are left alone."""
+    for it in sc.items:
+        if it.kind == 'light' and it.value('LightFalloffType') != 0:
+            it.props['LightFalloffType'] = [['3']]
+
+
 class Scene:
     def __init__(self):
         self.items = []
@@ -443,7 +463,8 @@ def read_lws(path):
         target.setdefault(kw, []).append(parts[1:])
         if cur is None:
             continue
-    # scene-level settings that appear before the first item
+    if version >= 8:
+        _modern_falloff(sc)
     return sc
 
 

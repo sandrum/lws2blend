@@ -375,3 +375,52 @@ PixelAspectRatio 2
     imgs = [n.image for n in paint.node_tree.nodes if n.type == 'TEX_IMAGE']
     assert imgs and all(i.packed_file for i in imgs)          # decoded IFF
     assert imgs[0].size[:] == (4, 1)
+
+
+@pytest.mark.parametrize('version, at_range_2, at_range_4',
+                         [(8, 1.0, 0.25), (5, 0.0, 0.0)])
+def test_light_falloff_on(tmp_path, version, at_range_2, at_range_4):
+    """Falloff 1 with range 2 is inverse square in LightWave 2019 and linear
+    before. Evaluates the light's nodes, then Cycles' own 1/d^2."""
+    from lightwave_scene_importer import build_blender
+    p = tmp_path / 'fall.lws'
+    p.write_text(f'LWSC\n{version}\n\nAddLight 20000000\nLightName Lamp\nLightType 1\n'
+                 'LightIntensity 1\nLightFalloffType 1\nLightRange 2\n')
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    build_blender.import_lws(str(p))
+    strength = next(n for n in bpy.data.objects['Lamp'].data.node_tree.nodes
+                    if n.type == 'EMISSION').inputs['Strength']
+
+    def value(sock, d):
+        if not sock.is_linked:
+            return sock.default_value
+        n = sock.links[0].from_node
+        if n.type == 'LIGHT_PATH':
+            return d
+        a, b = (value(s, d) for s in n.inputs[:2])
+        return {'MULTIPLY': lambda: a * b, 'DIVIDE': lambda: a / b,
+                'SUBTRACT': lambda: a - b, 'MAXIMUM': lambda: max(a, b)}[n.operation]()
+    for d, want in ((1, 4.0 if version == 8 else 0.5), (2, at_range_2), (4, at_range_4)):
+        assert abs(value(strength, d) / d ** 2 - want) < 1e-6
+
+
+@pytest.mark.parametrize('mode, bones_used', [(0, 6), (2, 6), (3, 4)])
+def test_bone_weights_limited_only_in_limited_mode(mode, bones_used):
+    import types
+    import numpy as np
+    from lightwave_scene_importer import bones
+    from lightwave_scene_importer.lws import Item
+    owner = Item('object', '10000000')
+    owner.props = {'BoneMode': [[str(mode)]], 'NumLimitedBones': [['4']],
+                   'BoneFalloffType': [['1']]}
+    infos = []
+    for k in range(6):
+        it = Item('bone', f'400{k}0000')
+        it.props = {'BoneRestPosition': [[str(k), '0', '0']], 'BoneRestLength': [['1']]}
+        b = bones.BoneInfo(it)
+        b.rest_obj = b.rest_local
+        infos.append(b)
+    layer = types.SimpleNamespace(points=np.array([[0.3, 1.0, 0.0]]), weight_maps={})
+    w = bones.compute_weights(owner, infos, layer, (0, 0, 0))
+    assert (w[:, 0] > 0).sum() == bones_used
+    assert abs(w.sum() - 1) < 1e-9
