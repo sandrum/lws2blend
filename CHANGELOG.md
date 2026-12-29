@@ -1,7 +1,7 @@
 # Changelog
 
-## Unreleased
-- Automatic releases raise the patch version (0.6.0 to 0.6.1) instead of the
+## 0.6.2 — 2026-12-28
+- Automatic releases raise the patch version (0.6.1 to 0.6.2) instead of the
   minor one. Bigger steps are set with `tools/build_addon.py --set-version`.
 - Fix: lights with falloff on in LightWave 2019 scenes (scene version 8) now
   fall off with inverse distance squared. LightWave 2019 has only Off and On,
@@ -9,6 +9,9 @@
 - Fix: `NumLimitedBones` only limits bone weights in Limited Bones mode.
   LightWave 2019 writes it in every mode, so weights were cut to 4 bones in
   Full and Faster Bones scenes too.
+
+## 0.6.1 — 2026-12-28
+- The add-on's website link points to ivansanchez.com/lws2blend.
 
 ## 0.6.0 — 2026-12-22
 - LightWave 5 and Amiga content: LWOB objects (surfaces, per-channel
