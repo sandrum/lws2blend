@@ -5,10 +5,9 @@
 
 * The newest release tag (vX.Y.Z) is the starting point.
 * If the add-on code (lightwave_scene_importer/) changed since that tag,
-  the next version bumps the minor number: v0.3.0 -> 0.4.0.
+  the next version bumps the patch number: v0.6.0 -> 0.6.1.
 * A version written into blender_manifest.toml that is already higher than
-  the newest tag wins, so a major release (1.0.0) or a patch can be chosen
-  by hand.
+  the newest tag wins, so a bigger step (0.7.0, 1.0.0) can be chosen by hand.
 * With nothing changed since the tag, the version stays the tag's and
   release=false (CI then builds but does not release).
 
@@ -52,7 +51,7 @@ def next_version(manifest_ver, tag, changed):
         return '.'.join(map(str, mv))
     if not changed:
         return '.'.join(map(str, tv))
-    return f'{tv[0]}.{tv[1] + 1}.0'
+    return f'{tv[0]}.{tv[1]}.{tv[2] + 1}'
 
 
 def main():

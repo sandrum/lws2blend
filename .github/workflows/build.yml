@@ -3,8 +3,8 @@ name: Build add-on
 # Every push and pull request: run the tests, then build the add-on zip.
 # Pushes to main only: once tests and build pass, publish the zip as a new
 # release. The version is worked out by tools/next_version.py: when the
-# add-on code changed since the newest release tag, the minor version goes
-# up (v0.3.0 -> 0.4.0); a higher version written into blender_manifest.toml
+# add-on code changed since the newest release tag, the patch version goes
+# up (v0.6.0 -> 0.6.1); a higher version written into blender_manifest.toml
 # by hand wins (e.g. 1.0.0). Pushes that only touch docs, tests or CI
 # rebuild the current version without releasing.
 #

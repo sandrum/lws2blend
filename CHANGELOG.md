@@ -1,6 +1,8 @@
 # Changelog
 
 ## Unreleased
+- Automatic releases raise the patch version (0.6.0 to 0.6.1) instead of the
+  minor one. Bigger steps are set with `tools/build_addon.py --set-version`.
 - Fix: lights with falloff on in LightWave 2019 scenes (scene version 8) now
   fall off with inverse distance squared. LightWave 2019 has only Off and On,
   and On was read as the linear falloff of older versions.

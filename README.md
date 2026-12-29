@@ -223,11 +223,11 @@ tools/check_scene.py        lists the objects and images scenes need, and which 
 
 Every push to `main` runs the tests and builds the add-on. When the add-on
 code (`lightwave_scene_importer/`) changed since the newest release, CI
-publishes a new release with the minor version raised (v0.3.0 → v0.4.0);
+publishes a new release with the patch version raised (v0.6.0 → v0.6.1);
 pushes that only touch docs, tests or CI rebuild without releasing. The
 version is stamped into the zip's manifest, `bl_info` and `pyproject.toml`
 at build time, so nothing needs editing by hand. To choose a version
-yourself (a 1.0.0, or a patch release), set it with
+yourself (a bigger step, such as 0.7.0 or 1.0.0), set it with
 
 ```bash
 python tools/build_addon.py --set-version 1.0.0
