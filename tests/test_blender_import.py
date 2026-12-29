@@ -375,6 +375,12 @@ PixelAspectRatio 2
     imgs = [n.image for n in paint.node_tree.nodes if n.type == 'TEX_IMAGE']
     assert imgs and all(i.packed_file for i in imgs)          # decoded IFF
     assert imgs[0].size[:] == (4, 1)
+    # no radiosity: the glowing surface is seen but lights nothing
+    decal = hull.data.materials[1]
+    bsdf = next(n for n in decal.node_tree.nodes if n.type == 'BSDF_PRINCIPLED')
+    assert bsdf.inputs['Emission Strength'].is_linked
+    assert any(n.type == 'LIGHT_PATH' for n in decal.node_tree.nodes)
+    assert decal.cycles.emission_sampling == 'NONE'
 
 
 @pytest.mark.parametrize('version, at_range_2, at_range_4',

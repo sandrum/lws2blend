@@ -192,6 +192,15 @@ def make_light(item, log=print, t=0.0, frame_range=None, fps=30.0):
     return ld
 
 
+def uses_radiosity(sc):
+    """True if the LightWave scene renders with radiosity."""
+    v = sc.settings.get('EnableRadiosity') or _find_any(sc, 'EnableRadiosity')
+    try:
+        return float(v[0][0]) != 0
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
 def setup_world(scene, sc, resolver, log=print, linear_8bit=False):
     world = scene.world or bpy.data.worlds.new('World')
     scene.world = world
@@ -258,7 +267,7 @@ def setup_render(scene, sc, log=print):
             return default
     scene.render.engine = 'CYCLES'          # light falloff nodes need Cycles
     cy = scene.cycles
-    gi = get('EnableRadiosity', 0) != 0
+    gi = uses_radiosity(sc)
     diffuse = int(get('DiffuseBounces', 1)) if gi else 0
     refl = int(get('ReflectionLimit', 8))
     refr = int(get('RefractionLimit', 8))

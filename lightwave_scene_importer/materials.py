@@ -392,7 +392,7 @@ _PRINCIPLED = {
 
 class MaterialBuilder:
     def __init__(self, resolver, linear_8bit=True, log=print, ambient=None,
-                 classic_diffuse=True):
+                 classic_diffuse=True, radiosity=True):
         self.resolver = resolver
         # LightWave's Standard material and classic surfaces shade diffuse as
         # colour x diffuse x light, without the 1/pi of a physical diffuse
@@ -402,6 +402,7 @@ class MaterialBuilder:
         # LightWave ambient light (colour * intensity): a flat, unshadowed
         # term added to every diffuse surface.
         self.ambient = ambient if ambient and max(ambient) > 0 else None
+        self.radiosity = radiosity
         self.log = log
         self.images = {}
         self.unsupported = set()
@@ -451,10 +452,42 @@ class MaterialBuilder:
             self._add_ambient(nt, out)
         if self.classic_diffuse:
             self._scale_classic_diffuse(nt)
+        if not self.radiosity:
+            self._keep_glow_to_itself(mat)
         if self.uses_position:
             mat['lw_uses_position'] = True
         if self.weight_maps:
             mat['lw_weight_maps'] = sorted(self.weight_maps)
+
+    def _keep_glow_to_itself(self, mat):
+        """Without radiosity a glowing surface (luminosity or the ambient
+        term) lights nothing else; in Cycles it would light its neighbours."""
+        nt = mat.node_tree
+        keep = None
+        for n in list(nt.nodes):
+            name = {'ShaderNodeBsdfPrincipled': 'Emission Strength',
+                    'ShaderNodeEmission': 'Strength'}.get(n.bl_idname)
+            if name is None:
+                continue
+            strength = n.inputs[name]
+            if not strength.links and not strength.default_value:
+                continue
+            if keep is None:
+                lp = nt.nodes.new('ShaderNodeLightPath')
+                keep = nt.nodes.new('ShaderNodeMath')
+                keep.operation = 'SUBTRACT'
+                keep.label = 'LW glow: not on diffuse rays'
+                keep.inputs[0].default_value = 1.0
+                nt.links.new(lp.outputs['Is Diffuse Ray'], keep.inputs[1])
+                mat.cycles.emission_sampling = 'NONE'
+            mul = nt.nodes.new('ShaderNodeMath')
+            mul.operation = 'MULTIPLY'
+            if strength.links:
+                nt.links.new(strength.links[0].from_socket, mul.inputs[0])
+            else:
+                mul.inputs[0].default_value = strength.default_value
+            nt.links.new(keep.outputs[0], mul.inputs[1])
+            nt.links.new(mul.outputs[0], strength)
 
     def _scale_classic_diffuse(self, nt):
         """LightWave's Standard/classic shading, measured against LightWave

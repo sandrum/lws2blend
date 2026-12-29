@@ -28,7 +28,7 @@ from .bones import build_armature
 from .layers import POSITION_ATTR, WEIGHT_ATTR
 from .ik import apply_object_ik, find_goals
 from .materials import MaterialBuilder, read_surfaces
-from .lights import make_light, setup_world, setup_render
+from .lights import make_light, setup_world, setup_render, uses_radiosity
 
 
 def lw_to_bl(v):
@@ -353,7 +353,8 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
         _log(f'  ambient light {tuple(round(a, 3) for a in ambient)} added to surfaces')
     matb = MaterialBuilder(resolver, linear_8bit=(cs8.lower() == 'linear') and match_color,
                            log=_log, ambient=ambient,
-                           classic_diffuse=match_color) if build_materials else None
+                           classic_diffuse=match_color,
+                           radiosity=uses_radiosity(sc) or not match_color) if build_materials else None
     cache = MeshCache(resolver, matb)
     fps = sc.fps
     scene = bpy.context.scene

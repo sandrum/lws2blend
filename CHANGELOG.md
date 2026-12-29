@@ -9,6 +9,11 @@
 - Fix: `NumLimitedBones` only limits bone weights in Limited Bones mode.
   LightWave 2019 writes it in every mode, so weights were cut to 4 bones in
   Full and Faster Bones scenes too.
+- Fix: LightWave 5 surfaces with no diffuse value (mostly glowing ones) were
+  given 100% diffuse and lit on top of their glow. The value is 0.
+- Fix: textured glowing surfaces use the surface colour, not colour x diffuse.
+- Fix: without radiosity, glowing surfaces and the ambient term no longer
+  light other objects. A glowing backdrop sphere tinted the model blue.
 
 ## 0.6.1 — 2026-12-28
 - The add-on's website link points to ivansanchez.com/lws2blend.

@@ -598,8 +598,9 @@ class LayerStack:
             d = diff if _is_sock(diff) else (diff, diff, diff)
             base_col = self.mix(col, d, 1.0, 'MULTIPLY', True)
             self.link(base_col, n.inputs['Base Color'])
-            if base.get('Luminosity'):
-                self.link(base_col, n.inputs['Emission Color'])
+            # glow is the surface colour, whatever the diffuse value
+            if base.get('Luminosity') and _is_sock(col):
+                self.link(col, n.inputs['Emission Color'])
         simple = {'Specular': ('Specular IOR Level', None),
                   'Glossiness': ('Roughness', 'invert'),
                   'Reflection': ('Metallic', None),

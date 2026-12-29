@@ -84,6 +84,7 @@ def test_lwob_surfaces(tmp_path):
     assert tex['axis'] == 1 and tex['center'] == (0.0, 1.0, 0.0)
     assert tex['image'] == 'Work:Ship/Images/paint.iff'
     assert decal.legacy['LUMI'] == 1.0 and decal.smoothing == 0.0
+    assert decal.legacy['DIFF'] == 0.0                    # left out means 0
 
 
 def ilbm_file(w, h, planes, body, cmap=None, comp=0, camg=None):

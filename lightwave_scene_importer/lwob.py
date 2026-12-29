@@ -208,6 +208,8 @@ def read_lwob_surfaces(path):
             legacy['GLOS'] = 0.4
         if flags & _LUMINOUS and 'LUMI' not in legacy:
             legacy['LUMI'] = 1.0
+        # LightWave 5 leaves DIFF out when it is 0 (mostly on glowing surfaces)
+        legacy.setdefault('DIFF', 0.0)
         if flags & _SMOOTHING:
             s.smoothing = sman if sman else math.radians(89.5)
         else:
