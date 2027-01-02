@@ -70,6 +70,13 @@ def test_image_world_image_and_content_dir_hint(content, capsys):
     rep = check_scene.Checker().check(str(content / 'Scenes' / 'sky.lws'))
     assert problems(rep) == {('image', 'Images/sky.hdr'): 'missing'}
 
+    # the background picture is checked too
+    src += '\nBGImage\n{ Clip\n  { Still\n    "Images/clouds.jpg"\n  }\n}\n'
+    (content / 'Scenes' / 'sky.lws').write_text(src)
+    rep = check_scene.Checker().check(str(content / 'Scenes' / 'sky.lws'))
+    assert problems(rep) == {('image', 'Images/sky.hdr'): 'missing',
+                             ('image', 'Images/clouds.jpg'): 'missing'}
+
     # a scene moved away from its content: the hint points at --content-dir
     elsewhere = content.parent / 'elsewhere'
     elsewhere.mkdir()

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+- The background image (Compositing panel) fills the frame behind the scene,
+  as in LightWave. It lights nothing and is not reflected. Scene checks list
+  it when it is missing.
+- Fix: Image World pictures were read as panoramas and turned the wrong way,
+  so scenes were lit from the wrong side and with the wrong colours.
+  LightWave reads them as angular maps (light probes), with the picture's
+  centre straight ahead.
+- Fix: in scenes saved before LightWave 2019, a light with no falloff setting
+  does not fade. It was imported as inverse distance squared with a range of
+  1 m, which left it almost off.
+- Fix: one physically based or reflecting surface made every classic surface
+  in the scene shine with the sky and the objects around it. Classic
+  highlights see lights only again, unless the scene has physically based
+  metal, glass or clear coat; reflecting classic surfaces still show the sky.
+
 ## 0.6.4 — 2027-01-02
 - Turbulence2D, Turbulent Noise, Turbulence and Honeycomb nodes, with their
   colour and alpha outputs, backgrounds and blending modes. Surfaces masked

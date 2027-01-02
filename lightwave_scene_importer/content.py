@@ -162,6 +162,11 @@ def image_world_paths(sc):
     return paths
 
 
+def background_path(sc):
+    """The picture LightWave composites behind the scene, or None."""
+    return still_path(sc.settings.get('BGImage', []))
+
+
 def still_path(body):
     """The image path in a plugin block's '{ Still' entry, or None."""
     path = None

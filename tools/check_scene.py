@@ -100,11 +100,13 @@ class Checker:
                 seen_images.add(img)
                 ifull = resolver.resolve(img, os.path.dirname(full))
                 add('image', img, ifull, _image_problem(ifull), used_by=path)
-        for img in content.image_world_paths(sc):
-            if img not in seen_images:
+        scene_images = [(img, 'Image World') for img in content.image_world_paths(sc)]
+        scene_images.append((content.background_path(sc), 'background image'))
+        for img, used_by in scene_images:
+            if img and img not in seen_images:
                 seen_images.add(img)
                 ifull = resolver.resolve(img)
-                add('image', img, ifull, _image_problem(ifull), used_by='Image World')
+                add('image', img, ifull, _image_problem(ifull), used_by=used_by)
         return rep
 
 

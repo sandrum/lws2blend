@@ -16,7 +16,7 @@ import os
 
 import bpy
 
-from .content import still_path
+from .content import background_path, still_path
 
 LIGHT_TYPES = {0: 'SUN', 1: 'POINT', 2: 'SPOT', 3: 'AREA', 4: 'AREA', 5: 'AREA'}
 
@@ -215,6 +215,7 @@ def uses_radiosity(sc):
 def setup_world(scene, sc, resolver, log=print, linear_8bit=False):
     world = scene.world or bpy.data.worlds.new('World')
     scene.world = world
+    world.pop('lw_image_world', None)
     bd = sc.settings.get('BackdropColor') or _find_any(sc, 'BackdropColor')
     try:
         color = tuple(float(x) for x in bd[0][:3]) if bd else (0.0, 0.0, 0.0)
@@ -248,24 +249,152 @@ def setup_world(scene, sc, resolver, log=print, linear_8bit=False):
             if full is None:
                 log(f'  Image World: image {path!r} not found; using backdrop colour')
                 continue
-            env = nt.nodes.new('ShaderNodeTexEnvironment')
+            tc = nt.nodes.new('ShaderNodeTexCoord')
+            env = _image_world(nt, tc.outputs['Generated'], heading, pitch)
             env.image = bpy.data.images.load(full, check_existing=True)
             if linear_8bit and env.image.depth <= 32:
                 # LightWave reads 8-bit images as linear in this scene
                 env.image.colorspace_settings.name = 'Non-Color'
-            mp = nt.nodes.new('ShaderNodeMapping')
-            tc = nt.nodes.new('ShaderNodeTexCoord')
-            # LightWave's image centre faces +Z (Blender +Y); Blender's
-            # equirect centre faces -X, hence the extra quarter turn.
-            # Verified against a LightWave render.
-            mp.inputs['Rotation'].default_value = (pitch, 0.0, math.pi / 2 + heading)
-            nt.links.new(tc.outputs['Generated'], mp.inputs['Vector'])
-            nt.links.new(mp.outputs['Vector'], env.inputs['Vector'])
             nt.links.new(env.outputs['Color'], bg.inputs['Color'])
             bg.inputs['Strength'].default_value = bright
+            world['lw_image_world'] = (heading, pitch, bright)
             log(f'  Image World: {os.path.basename(full)}')
         elif pname == 'SkyTracer2':
             log('  SkyTracer2 sky is not converted (procedural); using backdrop colour')
+    _background_picture(nt, sc, resolver, log, linear_8bit)
+
+
+def _image_world(nt, direction, heading, pitch):
+    """Image texture node looking up Image World's picture in a direction.
+
+    The picture is an angular map (a light probe, not a panorama): straight
+    ahead is its centre, and the distance from there is the angle from
+    straight ahead, reaching half the picture straight behind. Measured in
+    LightWave 2019 with ramp pictures of several shapes, to within their
+    8-bit steps over the whole frame. Pitch is only exact straight ahead."""
+    def math_node(op, *args):
+        m = nt.nodes.new('ShaderNodeMath')
+        m.operation = op
+        for sock, v in zip(m.inputs, args):
+            if isinstance(v, (int, float)):
+                sock.default_value = v
+            else:
+                nt.links.new(v, sock)
+        return m.outputs[0]
+    turn = nt.nodes.new('ShaderNodeMapping')
+    turn.inputs['Rotation'].default_value = (0.0, 0.0, -heading)
+    nt.links.new(direction, turn.inputs['Vector'])
+    sep = nt.nodes.new('ShaderNodeSeparateXYZ')
+    nt.links.new(turn.outputs['Vector'], sep.inputs[0])
+    x, ahead, up = sep.outputs
+    off_axis = math_node('SQRT', math_node('ADD', math_node('MULTIPLY', x, x),
+                                           math_node('MULTIPLY', up, up)))
+    scale = math_node('DIVIDE', math_node('ARCCOSINE', ahead),
+                      math_node('MULTIPLY', math_node('MAXIMUM', off_axis, 1e-6), 2 * math.pi))
+    uv = nt.nodes.new('ShaderNodeCombineXYZ')
+    for k, (v, centre) in enumerate(((x, 0.5), (up, 0.5 - pitch / (2 * math.pi)))):
+        nt.links.new(math_node('MULTIPLY_ADD', v, scale, centre), uv.inputs[k])
+    img = nt.nodes.new('ShaderNodeTexImage')
+    img.label = 'Image World'
+    nt.links.new(uv.outputs[0], img.inputs['Vector'])
+    return img
+
+
+def reflect_image_world(mat, world):
+    """Add Image World's reflection to the reflecting classic surfaces of a
+    material, looked up directly. The world itself can then be hidden from
+    glossy rays, which would show it in every classic highlight as well."""
+    nt = mat.node_tree
+    heading, pitch, bright = world['lw_image_world']
+    image = next(n.image for n in world.node_tree.nodes
+                 if n.bl_idname == 'ShaderNodeTexImage' and n.label == 'Image World')
+    for n in [n for n in nt.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'
+              and n.get('lw_classic_diffuse') and not n.get('lw_sky_reflection')]:
+        amount = n.inputs['Metallic']
+        if not amount.links and amount.default_value <= 0.0:
+            continue
+        n['lw_sky_reflection'] = True
+        geo = nt.nodes.new('ShaderNodeNewGeometry')
+        away = nt.nodes.new('ShaderNodeVectorMath')
+        away.operation = 'SCALE'
+        away.inputs['Scale'].default_value = -1.0
+        nt.links.new(geo.outputs['Incoming'], away.inputs[0])
+        mirror = nt.nodes.new('ShaderNodeVectorMath')
+        mirror.operation = 'REFLECT'
+        nt.links.new(away.outputs[0], mirror.inputs[0])
+        bump = n.inputs['Normal'].links
+        nt.links.new(bump[0].from_socket if bump else geo.outputs['Normal'], mirror.inputs[1])
+        env = _image_world(nt, mirror.outputs[0], heading, pitch)
+        env.image = image
+        tint = nt.nodes.new('ShaderNodeVectorMath')     # as Metallic tints it
+        tint.operation = 'MULTIPLY'
+        nt.links.new(env.outputs['Color'], tint.inputs[0])
+        color = n.inputs['Base Color']
+        if color.links:
+            nt.links.new(color.links[0].from_socket, tint.inputs[1])
+        else:
+            tint.inputs[1].default_value = color.default_value[:3]
+        # like the highlight, left out of diffuse bounces
+        lp = nt.nodes.new('ShaderNodeLightPath')
+        seen = nt.nodes.new('ShaderNodeMath')
+        seen.operation = 'SUBTRACT'
+        seen.inputs[0].default_value = bright
+        scaled = nt.nodes.new('ShaderNodeMath')
+        scaled.operation = 'MULTIPLY'
+        scaled.inputs[0].default_value = bright
+        nt.links.new(lp.outputs['Is Diffuse Ray'], scaled.inputs[1])
+        nt.links.new(scaled.outputs[0], seen.inputs[1])
+        strength = nt.nodes.new('ShaderNodeMath')
+        strength.operation = 'MULTIPLY'
+        nt.links.new(seen.outputs[0], strength.inputs[0])
+        if amount.links:
+            nt.links.new(amount.links[0].from_socket, strength.inputs[1])
+        else:
+            strength.inputs[1].default_value = amount.default_value
+        em = nt.nodes.new('ShaderNodeEmission')
+        em.label = 'LW sky reflection'
+        nt.links.new(tint.outputs[0], em.inputs['Color'])
+        nt.links.new(strength.outputs[0], em.inputs['Strength'])
+        targets = [l.to_socket for l in n.outputs[0].links]
+        add = nt.nodes.new('ShaderNodeAddShader')
+        nt.links.new(n.outputs[0], add.inputs[0])
+        nt.links.new(em.outputs[0], add.inputs[1])
+        for t in targets:
+            nt.links.new(add.outputs[0], t)
+        mat.cycles.emission_sampling = 'NONE'
+
+
+def _background_picture(nt, sc, resolver, log, linear_8bit):
+    """The compositing background picture: fills the frame behind everything
+    at its own brightness, seen by the camera only. It lights nothing and is
+    not reflected; the backdrop or Image World still does that."""
+    path = background_path(sc)
+    if not path:
+        return
+    full = resolver.resolve(path)
+    if full is None:
+        log(f'  background image {path!r} not found')
+        return
+    out = next((n for n in nt.nodes if n.bl_idname == 'ShaderNodeOutputWorld'), None)
+    if out is None or not out.inputs['Surface'].links:
+        return
+    img = nt.nodes.new('ShaderNodeTexImage')
+    img.image = bpy.data.images.load(full, check_existing=True)
+    if linear_8bit and img.image.depth <= 32:
+        img.image.colorspace_settings.name = 'Non-Color'
+    tc = nt.nodes.new('ShaderNodeTexCoord')
+    lp = nt.nodes.new('ShaderNodeLightPath')
+    bg = nt.nodes.new('ShaderNodeBackground')
+    mix = nt.nodes.new('ShaderNodeMixShader')
+    for n, label in ((bg, 'LightWave background image'), (img, 'Background image')):
+        n.label = label
+    nt.links.new(tc.outputs['Window'], img.inputs['Vector'])
+    nt.links.new(img.outputs['Color'], bg.inputs['Color'])
+    nt.links.new(lp.outputs['Is Camera Ray'], mix.inputs['Fac'])
+    nt.links.new(out.inputs['Surface'].links[0].from_socket, mix.inputs[1])
+    nt.links.new(bg.outputs[0], mix.inputs[2])
+    nt.links.new(mix.outputs[0], out.inputs['Surface'])
+    log(f'  background image: {os.path.basename(full)}')
 
 
 def setup_render(scene, sc, log=print):

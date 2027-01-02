@@ -34,7 +34,7 @@ node graphs, lights, cameras and colour-space settings.
 | **Textures** | Found by their stored path, then by file name anywhere in the content folder, so moved files and textures shared between projects still resolve |
 | **Cameras** | Zoom factor and aperture, resolution, depth of field; target items become Track To constraints |
 | **Lights** | Distant, point, spot, area and linear lights with colour, intensity, cone and soft edge, and shadows on or off; LightWave falloff modes (off, linear, inverse distance, inverse distance²) via Cycles light nodes |
-| **Environment & GI** | Backdrop colour and Image World (orientation and colour space as in LightWave); radiosity and bounce limits become Cycles light paths; disabled plugins are respected |
+| **Environment & GI** | Backdrop colour, Image World (an angular map, with orientation and colour space as in LightWave) and the background image, seen by the camera only; radiosity and bounce limits become Cycles light paths; disabled plugins are respected |
 | **Scene** | Frame range and fps; posed at the scene's current frame, the frame LightWave's *Render Current Frame* (F9) renders; inactive items hidden from render; LightWave colour-space settings |
 | **File versions** | Scenes from LightWave 5 onward, Amiga included: LightWave 5 scenes and objects, Amiga volume paths (`3D:Ship/Objects/Hull`), files with no extension (turn off the file browser's filter to pick such a scene) and Amiga IFF (ILBM) textures; LightWave 6+ scenes with or without item IDs |
 
@@ -59,7 +59,7 @@ Requires **Blender 4.4 or later**.
 | Pose Frame | Current Frame | Frame to pose the scene at: the saved current frame, or the first frame of the render range |
 | Import Animation | on | Bake LightWave motion envelopes to keyframes |
 | Materials | on | Convert surfaces and textures |
-| Lights & Environment | on | Convert lights, backdrop and Image World |
+| Lights & Environment | on | Convert lights, backdrop, Image World and background image |
 | Match LightWave Color Space | on | Follow the scene's colour settings. With LightWave's *Linear* settings, 8-bit images load as non-colour data and the view transform is set to *Raw*. |
 | Solve Object IK | off | Pull object IK chains (items with a Goal Object) onto their goals within their joint limits |
 | Viewport Subdivision | 1 | Cap on viewport subdivision for subpatches |
@@ -82,7 +82,7 @@ a scene fully, all of them must be on disk:
 |---|---|---|
 | Scene (`.lws`) | – | hierarchy, animation, lights, cameras, settings |
 | Objects (`.lwo`) | the scene | geometry, surfaces, bones' weights, morphs |
-| Images (`.png`, `.jpg`, `.tga`, `.exr`, `.hdr`…) | objects' surfaces, and the scene's Image World | textures and the environment |
+| Images (`.png`, `.jpg`, `.tga`, `.exr`, `.hdr`…) | objects' surfaces, and the scene's Image World and background image | textures, the environment and the backdrop |
 
 LightWave stores these paths relative to the **content directory**, so keep
 the folder structure the scene was saved with (typically `Scenes/`,

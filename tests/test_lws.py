@@ -2,6 +2,7 @@ import math
 
 from conftest import load
 
+content = load('content')
 lws = load('lws')
 
 MODERN = """LWSC
@@ -211,9 +212,30 @@ def test_light_falloff_codes_depend_on_scene_version(tmp_path):
         return [it.value('LightFalloffType', default=None) for it in sc.items]
     # LightWave 2019: off or on, and on is inverse distance squared (3)
     assert codes(8) == [0, 3, 3, None]
-    # older: 1 linear, 2 inverse distance; a missing line stays missing
-    assert codes(5) == [0, 1, 2, None]
-    assert codes(3) == [0, 1, 2, None]
+    # older: 1 linear, 2 inverse distance; a missing line is a light that
+    # does not fade (measured in LightWave 2019)
+    assert codes(5) == [0, 1, 2, 0]
+    assert codes(3) == [0, 1, 2, 0]
+
+
+def test_background_image(tmp_path):
+    text = MODERN + """
+BGImage
+{ Clip
+  { Still
+    "Images/clouds.jpg"
+  }
+  Flags 80
+}
+SolidBackdrop 1
+BackdropColor 0.5 0 0
+"""
+    sc = lws.read_lws(write(tmp_path, text))
+    assert content.background_path(sc) == 'Images/clouds.jpg'
+    bd = sc.settings.get('BackdropColor') or sc.items[-1].props['BackdropColor']
+    assert bd == [['0.5', '0', '0']]            # reading goes on after the block
+    none = lws.read_lws(write(tmp_path, MODERN + '\nBGImage\nSolidBackdrop 1\n'))
+    assert content.background_path(none) is None
 
 
 def test_bone_limit_only_in_limited_mode(tmp_path):

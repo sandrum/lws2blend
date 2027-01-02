@@ -28,7 +28,7 @@ from .bones import build_armature
 from .layers import POSITION_ATTR, WEIGHT_ATTR
 from .ik import apply_object_ik, find_goals
 from .materials import MaterialBuilder, read_surfaces
-from .lights import legacy_gain, make_light, setup_world, setup_render, uses_radiosity
+from .lights import legacy_gain, make_light, reflect_image_world, setup_world, setup_render, uses_radiosity
 
 
 def lw_to_bl(v):
@@ -623,48 +623,42 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
 
 
 def _classic_glossy_visibility(scene, coll, log):
-    """LightWave's classic specular shows lights only. When every surface is
-    classic/Standard, hide objects from glossy rays so the highlights see
-    the lights alone (other objects then don't appear in reflections), and
-    hide the backdrop too when no surface uses Reflection."""
+    """LightWave's classic specular shows lights only. Blender can only hide
+    things from the glossy rays of every surface at once, so do that unless
+    a physically based surface needs its reflections (metal, glass, a clear
+    coat; on others they are faint): hide objects, so the highlights see the
+    lights alone (other objects then don't appear in reflections), and the
+    backdrop too. Surfaces with Reflection get Image World's another way."""
     mats = {m for ob in coll.all_objects if ob.type == 'MESH'
             for m in ob.data.materials if m and m.node_tree}
-    classic = reflects = False
+    classic = False
     for m in mats:
         for n in m.node_tree.nodes:
             if n.bl_idname != 'ShaderNodeBsdfPrincipled':
                 continue
-            if not n.get('lw_classic_diffuse'):
-                return                      # physically based surfaces: keep reflections
-            met = n.inputs['Metallic']
-            reflects |= bool(met.links) or met.default_value > 0.0
-            classic = True
+            if n.get('lw_classic_diffuse'):
+                classic = True
+            elif any(n.inputs[k].links or n.inputs[k].default_value > 0.0 for k in
+                     ('Metallic', 'Transmission Weight', 'Coat Weight')):
+                return
     if not classic:
         return
     for ob in coll.all_objects:
         if ob.type == 'MESH':
             ob.visible_glossy = False
-    w = scene.world
     # LightWave's specular highlight sees lights only. Cycles' glossy lobe
     # would also pick up the backdrop, which washes out dark and shiny
     # surfaces (a black, 100% specular part came out mid grey). Reflections
-    # of a plain backdrop are faint, so hide it from glossy rays unless the
-    # surfaces reflect an image environment, where the reflection matters.
-    image_env = bool(w and w.node_tree and any(
-        n.bl_idname == 'ShaderNodeTexEnvironment' and n.image for n in w.node_tree.nodes))
-    hide_backdrop = not (reflects and image_env)
-    if hide_backdrop and w and w.node_tree:
-        nt = w.node_tree
-        out = next((n for n in nt.nodes if n.bl_idname == 'ShaderNodeOutputWorld'), None)
-        if out and out.inputs['Surface'].links:
-            src = out.inputs['Surface'].links[0].from_socket
-            lp = nt.nodes.new('ShaderNodeLightPath')
-            mix = nt.nodes.new('ShaderNodeMixShader')
-            nt.links.new(lp.outputs['Is Glossy Ray'], mix.inputs['Fac'])
-            nt.links.new(src, mix.inputs[1])
-            nt.links.new(mix.outputs[0], out.inputs['Surface'])
-    log('  classic surfaces: highlights see lights only'
-        + (' (backdrop hidden from them too)' if hide_backdrop else ''))
+    # of a plain backdrop are faint and go too; those of an image are not.
+    # This is not done with the Light Path node: Cycles also samples the
+    # backdrop as a light, and those samples are not glossy rays.
+    w = scene.world
+    if w:
+        if 'lw_image_world' in w:
+            for m in mats:
+                reflect_image_world(m, w)
+        w.cycles_visibility.glossy = False
+    log('  classic surfaces: highlights see lights only')
 
 
 def link_references(mats, sc, bl_of, log):

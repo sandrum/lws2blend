@@ -266,8 +266,13 @@ def bone_limit(item):
 def _modern_falloff(sc):
     """Scene version 8 (LightWave 2019) has only two light falloffs: off (0)
     and on, which is inverse distance squared. Write it as the older code for
-    that, 3; in older scenes 1 is linear. Lights with no LightFalloffType
-    line are left alone."""
+    that, 3; in older scenes 1 is linear. Older scenes leave the line out
+    for a light that does not fade (measured), so write the 0."""
+    if sc.version < 8:
+        for it in sc.items:
+            if it.kind == 'light':
+                it.props.setdefault('LightFalloffType', [['0']])
+        return
     for it in sc.items:
         if it.kind == 'light' and it.value('LightFalloffType') != 0:
             it.props['LightFalloffType'] = [['3']]
@@ -342,8 +347,15 @@ def read_lws(path):
             continue
         if kw == '{':                       # some other block: skip balanced
             depth = 1
+            if lines[i - 2].strip() == 'BGImage':
+                # the compositing background picture, kept as raw lines
+                body = sc.settings['BGImage'] = []
+            else:
+                body = None
             while i < n and depth:
                 s = lines[i].strip()
+                if body is not None:
+                    body.append(s)
                 if s.startswith('{'):
                     depth += 1
                 elif s.startswith('}'):
@@ -427,6 +439,8 @@ def read_lws(path):
             sc.by_id[cur.id] = cur
             continue
 
+        if kw == 'BGImage':                 # its clip block follows
+            continue
         if kw == 'Channel' and cur is not None:
             pending_channel = int(parts[1])
             continue
@@ -463,8 +477,7 @@ def read_lws(path):
         target.setdefault(kw, []).append(parts[1:])
         if cur is None:
             continue
-    if version >= 8:
-        _modern_falloff(sc)
+    _modern_falloff(sc)
     return sc
 
 
