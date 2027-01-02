@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.4 — 2027-01-02
 - Turbulence2D, Turbulent Noise, Turbulence and Honeycomb nodes, with their
   colour and alpha outputs, backgrounds and blending modes. Surfaces masked
   or coloured by them came out plain before.
