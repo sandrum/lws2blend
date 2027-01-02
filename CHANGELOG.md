@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.3 — 2027-01-02
 - Multiply Material and Add Materials nodes. Surfaces using them lost their
   whole node material before. The Occlusion node that usually feeds them
   becomes Ambient Occlusion.
