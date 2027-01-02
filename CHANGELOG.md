@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.5 — 2027-01-02
 - The background image (Compositing panel) fills the frame behind the scene,
   as in LightWave. It lights nothing and is not reflected. Scene checks list
   it when it is missing.
