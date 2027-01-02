@@ -10,6 +10,18 @@
   strength LightWave gives it, also together with a normal map.
 - UDIM tile sets load as one tiled image; they were a flat colour before.
   `tools/check_scene.py` looks for them and for normal maps too.
+- Image nodes layer over their background: wired or stored background and
+  opacity, the picture's alpha channel, and the Normal, Additive, Subtractive,
+  Multiply, Screen, Darken, Lighten and Difference blending modes. Only the
+  top picture showed before.
+- Vec Mul nodes (colour times occlusion maps, for example).
+- Fix: pictures projected without UVs on Image and NormalMap nodes ignored
+  the projection axis, rotation and centre, and the Reset and Mirror tiling.
+- Fix: in classic texture layers (LightWave 5 to 2015 surfaces), pictures
+  projected along Y were upside down, a heading rotation turned the wrong
+  way, cubic sides were mirrored or turned, and spherical used the size.
+- Fix: Image nodes with inverted colour were not inverted, and ones with
+  inverted alpha were inverted in colour.
 - Fix: a normal wired into a Principled BSDF node was ignored.
 - Fix: LightWave's classic specular highlight follows bump and normals.
 - The node features are matched to LightWave 2019 renders of test panels

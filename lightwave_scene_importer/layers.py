@@ -10,9 +10,9 @@ The same stack appears in two places:
 Layers are evaluated bottom to top (LightWave sorts them by their ordinal
 string; the lowest ordinal is the top of the list). Supported layers:
 
-* Image maps with UV, planar or cubic projection, using LightWave's texture
-  centre / size / rotation measured in object coordinates, and planar,
-  cylindrical, spherical and cubic projections.
+* Image maps with UV, planar, cylindrical, spherical or cubic projection,
+  using LightWave's texture centre / size / rotation in object coordinates.
+  materials.py uses the same projections for Image and NormalMap nodes.
 * Turbulence / Fractal Noise (and other noise-like procedurals) as Blender
   noise, with the layer's texture value (colour or level).
 * Gradients driven by a weight map, slope or incidence angle (the weight
@@ -299,26 +299,62 @@ class LayerStack:
             self.used_position = True
         return self._pos
 
-    def texture_space(self, layer):
-        """Position in the layer's texture space: centred, unrotated and
-        divided by the texture size (Blender axis order)."""
-        cx, cy, cz = layer['center']
-        sx, sy, sz = layer['size']
+    @staticmethod
+    def rotation_steps(layer):
+        """Turns from object to texture space, in order (Blender axes).
+        Measured in LightWave 2019: node pictures turn the opposite way from
+        classic layers with the same angles."""
         h, p, bank = layer['rotation']
-        v = self.position()
-        sub = self.node('ShaderNodeVectorMath', -1300)
-        sub.operation = 'SUBTRACT'
-        self.link(v, sub.inputs[0])
-        sub.inputs[1].default_value = (cx, cz, cy)
-        v = sub.outputs[0]
-        # inverse of the LightWave rotation R = Rz(-h) Rx(-p) Ry(-b)
-        for axis, ang in (('Z_AXIS', h), ('X_AXIS', p), ('Y_AXIS', bank)):
+        if layer.get('node'):
+            return ('X_AXIS', -p), ('Z_AXIS', h), ('Y_AXIS', -bank)
+        return ('Y_AXIS', bank), ('Z_AXIS', -h), ('X_AXIS', p)
+
+    def turned(self, layer, v):
+        """A direction or centred position turned into texture space."""
+        for axis, ang in self.rotation_steps(layer):
             if abs(ang) > 1e-7:
                 r = self.node('ShaderNodeVectorRotate', -1150)
                 r.rotation_type = axis
                 r.inputs['Angle'].default_value = ang
                 self.link(v, r.inputs['Vector'])
                 v = r.outputs['Vector']
+        return v
+
+    def cubic_coords(self, layer, ts, tex):
+        """Cubic projection: each side takes the planar projection along the
+        axis it faces most. (Blender's box mapping turns or mirrors some.)"""
+        geo = self.node('ShaderNodeNewGeometry', -1500)
+        tr = self.node('ShaderNodeVectorTransform', -1350)
+        tr.vector_type, tr.convert_from, tr.convert_to = 'NORMAL', 'WORLD', 'OBJECT'
+        self.link(geo.outputs['True Normal'], tr.inputs[0])
+        size = self.node('ShaderNodeVectorMath', -1000)
+        size.operation = 'ABSOLUTE'
+        self.link(self.turned(layer, tr.outputs[0]), size.inputs[0])
+        n, p = self.node('ShaderNodeSeparateXYZ', -950), self.node('ShaderNodeSeparateXYZ', -850)
+        self.link(size.outputs[0], n.inputs[0])
+        self.link(ts, p.inputs[0])
+        nx, ny, nz = n.outputs['X'], n.outputs['Z'], n.outputs['Y']      # LightWave axes
+        lx, ly, lz = p.outputs['X'], p.outputs['Z'], p.outputs['Y']
+        side = self.math('GREATER_THAN', nx, self.math('MAXIMUM', ny, nz))
+        top = self.math('GREATER_THAN', ny, self.math('MAXIMUM', nx, nz))
+        comb = self.node('ShaderNodeCombineXYZ', -700)
+        self.link(self.math('ADD', self.mix(lx, lz, side, rgb=False), 0.5), comb.inputs['X'])
+        self.link(self.math('ADD', self.mix(ly, lz, top, rgb=False), 0.5), comb.inputs['Y'])
+        self.link(comb.outputs[0], tex.inputs['Vector'])
+
+    def texture_space(self, layer):
+        """Position in the layer's texture space: centred, unrotated and
+        divided by the texture size (Blender axis order)."""
+        cx, cy, cz = layer['center']
+        sx, sy, sz = layer['size']
+        v = self.position()
+        sub = self.node('ShaderNodeVectorMath', -1300)
+        sub.operation = 'SUBTRACT'
+        self.link(v, sub.inputs[0])
+        sub.inputs[1].default_value = (cx, cz, cy)
+        v = self.turned(layer, sub.outputs[0])
+        if layer['projection'] == SPHERICAL:     # size makes no difference to it
+            return v
         div = self.node('ShaderNodeVectorMath', -1000)
         div.operation = 'DIVIDE'
         self.link(v, div.inputs[0])
@@ -343,8 +379,8 @@ class LayerStack:
             t = ly
             comb = self.node('ShaderNodeCombineXYZ', -700)
             add_s = self.math('ADD', s, 0.5)
-            if axis == 1:                        # t = -z
-                t = self.math('MULTIPLY', lz, -1.0)
+            if axis == 1:                        # the picture's top is at +z
+                t = lz
             add_t = self.math('ADD', t, 0.5)
             self.link(add_s, comb.inputs['X'])
             self.link(add_t, comb.inputs['Y'])
@@ -355,13 +391,7 @@ class LayerStack:
             return
         if proj != CUBIC:
             self.b.unsupported.add('front image projection (shown as cubic)')
-        off = self.node('ShaderNodeVectorMath', -850)
-        off.operation = 'ADD'
-        self.link(ts, off.inputs[0])
-        off.inputs[1].default_value = (0.5, 0.5, 0.5)
-        self.link(off.outputs[0], tex.inputs['Vector'])
-        tex.projection = 'BOX'
-        tex.projection_blend = 0.0
+        self.cubic_coords(layer, ts, tex)
 
     def wrapped_coords(self, layer, ts, tex, proj):
         """Spherical and cylindrical projections, as in the LightWave SDK:
@@ -380,6 +410,8 @@ class LayerStack:
             xp, yp, zp = neg(lx), lz, neg(ly)
         # heading = -atan2(x', z'); u = 1 - heading / 2pi (wrapped by repeat)
         heading = neg(self.math('ARCTAN2', xp, zp))
+        if layer.get('node') and proj == CYLINDRICAL and axis != 1:
+            heading = neg(heading)          # measured: nodes wrap these the other way
         u = self.math('SUBTRACT', 1.0, self.math('DIVIDE', heading, 2 * math.pi))
         if proj == SPHERICAL:
             r = self.math('SQRT', self.math('ADD', self.math('MULTIPLY', xp, xp),

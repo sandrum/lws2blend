@@ -30,7 +30,7 @@ node graphs, lights, cameras and colour-space settings.
 | **Subpatches** | Subdivision Surface modifier at the scene's subpatch levels; in mixed layers only the subpatch faces are subdivided |
 | **Hierarchy & motion** | Parenting, item pivots as object origins, animation baked with LightWave's own TCB / Hermite / Bezier / Linear / Stepped envelope math and pre/post behaviours; channel values stay identical to LightWave's |
 | **Bones & IK** | One armature per boned object; LightWave bone weights (inverse-distance falloff, limited bones, strength, weight maps); IK goals and anchors as Blender IK constraints, so the IK stays live |
-| **Materials** | LWO3 node surfaces (Principled BSDF, Standard, Conductor, Dielectric, Image, NormalMap, Gradient, Incidence, Occlusion, Vertex Color; combined with Multiply Material and Add Materials), bump and normal maps, UDIM tile sets, and LWO2 classic surfaces; classic texture layers (on classic surfaces and inside Standard nodes) with UV, planar, cylindrical, spherical and cubic image projection (with repeats), Turbulence / Fractal Noise, opacity and blending modes |
+| **Materials** | LWO3 node surfaces (Principled BSDF, Standard, Conductor, Dielectric, Image, NormalMap, Gradient, Incidence, Occlusion, Vec Mul, Vertex Color; pictures layered over each other with opacity, alpha and blending modes; combined with Multiply Material and Add Materials), bump and normal maps, UDIM tile sets, UV, planar, cylindrical, spherical and cubic projection, and LWO2 classic surfaces; classic texture layers (on classic surfaces and inside Standard nodes) with UV, planar, cylindrical, spherical and cubic image projection (with repeats), Turbulence / Fractal Noise, opacity and blending modes |
 | **Textures** | Found by their stored path, then by file name anywhere in the content folder, so moved files and textures shared between projects still resolve |
 | **Cameras** | Zoom factor and aperture, resolution, depth of field; target items become Track To constraints |
 | **Lights** | Distant, point, spot, area and linear lights with colour, intensity, cone and soft edge, and shadows on or off; LightWave falloff modes (off, linear, inverse distance, inverse distance²) via Cycles light nodes |
@@ -176,6 +176,9 @@ Approximated or not converted yet:
   noise procedurals are close but not identical to LightWave's
 - Gradient layers with inputs other than weight map, slope or incidence
   angle; shader layers inside surfaces; front projection (shown as cubic)
+- Pictures projected from a reference object (placed as if from the object
+  itself) or with falloff; normal maps projected other than by UV or planar;
+  the Image node's rarer blending modes
 - Bump from nodes other than Image; Multiply Material by a colour (its
   brightness is used); displacement wired to the Surface node
 - Principled surfaces leaning far from the light can be up to about 10%

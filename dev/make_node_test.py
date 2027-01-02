@@ -1,7 +1,8 @@
 """Write a LightWave scene of flat panels that measures surface nodes: bump,
 normal maps, Multiply/Add Materials and Occlusion.
 
-    python dev/make_node_test.py <folder>
+    python dev/make_node_test.py <folder> [nodes|layers|projections|
+                                           projections-lwo2|projections-lwob]
 
 Render <folder>/Scenes/nodetest.lws in LightWave 2019 (content directory =
 <folder>) and import it in Blender: every panel is one flat value, to compare
@@ -23,6 +24,14 @@ Results (LightWave 2019.1.5), which the importer follows:
   N's place once: M - 0.21 a H N - 0.044 a grad H.
 * Occlusion.Out is 1.128 for an open surface. Mode 0 has no distance limit,
   mode 1 uses the distance.
+* Image node (layers): opacity x the picture's alpha mixes it over the
+  background by the blending mode, with no limit at 100%. A wired opacity
+  replaces the stored one. IINV inverts the alpha, INCR the colour.
+* Projections: the picture's top is at +y, or +z along the y axis. Cubic
+  sides take the planar projection of their axis; spherical ignores the size.
+  Nodes turn a picture the opposite way from classic layers and run a
+  cylinder along x or z the other way round. A planar NormalMap leans the
+  normal along the lines of equal v and u on the surface.
 """
 import json
 import os
@@ -72,7 +81,9 @@ def attributes(values):
 
 
 def node(server, values=None, file=None, tiled=False, amplitude=1.0, flip=(0, 0, 0),
-         uv='UV', mode=None, distance=1.0, name=None):
+         uv='UV', mode=None, distance=1.0, name=None, projection=5, axis=2,
+         scale=(1, 1, 1), position=(0, 0, 0), rotation=(0, 0, 0), wrap=1, opacity=1.0,
+         background=(0, 0, 0), blend=0, invert_alpha=0, invert_color=0):
     """One node (named "<server> (1)" unless given) for surface()."""
     data = attributes(values) if values else b''
     if server in ('Image', 'NormalMap'):
@@ -84,15 +95,19 @@ def node(server, values=None, file=None, tiled=False, amplitude=1.0, flip=(0, 0,
             form('IMST', chunk('    ', struct.pack('>f', 1.0))),
             *(chunk(k, u4(f)) for k, f in zip(('IINX', 'IINY', 'IINZ'), flip)
               if server == 'NormalMap'),
-            clip, param('IBMP', amplitude), chunk('IMAP', u4(5)), chunk('IAXS', u4(2)),
-            param('IUTD', 1.0), param('IVTD', 1.0), param('ISCL', 1.0, 1.0, 1.0),
-            param('IPOS', 0.0, 0.0, 0.0), param('IROT', 0.0, 0.0, 0.0),
+            clip, param('IBMP', amplitude), chunk('IMAP', u4(projection)),
+            chunk('IAXS', u4(axis)),
+            param('IUTD', 1.0), param('IVTD', 1.0), param('ISCL', *scale),
+            param('IPOS', *position), param('IROT', *rotation),
             param('IFAL', 0.0, 0.0, 0.0), chunk('IFOT', u4(0)), chunk('IWRL', u4(0)),
             chunk('IREF', s0('')), chunk('IUVI', s0(uv)), chunk('IUTI', u4(0)),
-            chunk('ITIM', u4(0)), chunk('IUTL', u4(1)), chunk('IVTL', u4(1))))
+            chunk('ITIM', u4(0)), chunk('IUTL', u4(wrap)), chunk('IVTL', u4(wrap))))
         if server == 'Image':
-            data = (param('IBGC', 0.0, 0.0, 0.0) + param('IOPC', 1.0)
-                    + chunk('IMOD', u4(0)) + chunk('IINV', u4(0)) + chunk('INCR', u4(0)) + data)
+            data = (param('IBGC', *background) + param('IOPC', opacity)
+                    + chunk('IMOD', u4(blend)) + chunk('IINV', u4(invert_alpha))
+                    + chunk('INCR', u4(invert_color)) + data)
+    elif server == 'Vec Mul':
+        data = param('VMLA', 0.0, 0.0, 0.0) + param('VMLB', 0.0, 0.0, 0.0)
     elif server == 'Occlusion':
         data = (chunk('OMDE', u4(mode or 0)) + param('OMAX', distance)
                 + chunk('OSMP', u4(8)) + chunk('OUTR', u4(1)))
@@ -136,12 +151,13 @@ def write_lwo(path, quads, surfaces):
 
 
 def write_png(path, w, h, pixel):
-    """pixel(x, y) -> (r, g, b), y down."""
+    """pixel(x, y) -> (r, g, b) or (r, g, b, alpha), y down."""
     def part(t, d):
         return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
     raw = b''.join(b'\0' + b''.join(bytes(pixel(x, y)) for x in range(w)) for y in range(h))
     with open(path, 'wb') as f:
-        f.write(b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+        f.write(b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack(
+                    '>IIBBBBB', w, h, 8, 6 if len(pixel(0, 0)) == 4 else 2, 0, 0, 0))
                 + part(b'IDAT', zlib.compress(raw)) + part(b'IEND', b''))
 
 
@@ -243,7 +259,166 @@ BackdropColor 0 0 0
 """
 
 
-def write(root):
+def layer_panels():
+    """Pictures over a background. Every panel is one flat grey."""
+    col = [SHADE, (P, 'Color', I, 'Color')]
+
+    def grey(n, name=None, **kw):
+        return node('Image', file=f'Images/grey{n}.png', name=name, **kw)
+
+    def over(top, back, opacity_from=None, output='Color', **kw):
+        extra = [grey(opacity_from, 'O')] if opacity_from else []
+        return ([pbr(), grey(top, **kw), grey(back, 'B'), *extra],
+                [*col, (I, 'Bg Color', 'B', 'Color')]
+                + ([(I, 'Opacity', 'O', output)] if opacity_from else []))
+
+    def times(output, *nodes):
+        return ([pbr(Color=(0.4, 0.4, 0.4)), node('Multiply Material'), *nodes], [
+            ('Surface', 'Material', M, 'Material'), (M, 'Material', P, 'Material'),
+            (M, 'Color', I, output)])
+
+    def product(*sources):
+        return ([pbr(), node('Vec Mul')] + [grey(n, k) for k, n in sources],
+                [SHADE, (P, 'Color', 'Vec Mul (1)', 'Result')]
+                + [('Vec Mul (1)', k, k, 'Color') for k, _ in sources])
+    found = {'plain': ([pbr(Color=(0.4, 0.4, 0.4))], [SHADE])}
+    for mode in range(8):
+        found[f'blend {mode}'] = over(40, 20, blend=mode)
+        found[f'blend {mode} darker'] = over(15, 45, blend=mode)
+    found.update({
+        'add 50%': over(40, 20, blend=1, opacity=0.5),
+        'opacity 25%': over(40, 20, opacity=0.25),
+        'opacity 150%': over(40, 20, opacity=1.5),
+        'opacity 50% stored background': (
+            [pbr(), grey(40, opacity=0.5, background=(0.2, 0.2, 0.2))], col),
+        'opacity 50% luma': times('Luma', grey(40, opacity=0.5)),
+        'opacity 50% alpha': times('Alpha', grey(40, opacity=0.5)),
+        'opacity wired': over(40, 20, 50),
+        'opacity wired, 50% stored': over(40, 20, 50, opacity=0.5),
+        'opacity from alpha': over(40, 20, '40alpha', 'Alpha'),
+        'alpha channel': over('40alpha', 20),
+        'alpha channel inverted': over('40alpha', 20, invert_alpha=1),
+        'no alpha channel inverted': over(60, 20, invert_alpha=1),
+        'colour inverted': ([pbr(), grey(60, invert_color=1)], col),
+        'vec mul': product(('A', 50), ('B', 40)), 'vec mul, B unwired': product(('A', 50))})
+    return [(name, 0.5, *v) for name, v in found.items()]
+
+
+TILT = (0.45, 0.3)        # depth gained per metre right and up
+SIZE, OFFSET = (1.3, 1.7, 0.9), (0.1, 0.2, 0.05)
+
+
+def projection_panels(form='LWO3'):
+    """Tilted panels with a picture (red grows right, green up) projected on
+    them. form: LWO3 (Image and NormalMap nodes), LWO2 or LWOB (classic)."""
+    classic = form != 'LWO3'
+    spherical, cylindrical, cubic = (2, 1, 3) if classic else (1, 2, 4)
+
+    def picture(**kw):
+        offset = kw.pop('offset', OFFSET)
+        kw = {'scale': SIZE, 'projection': 0, **kw}
+
+        def make(name, x, y):
+            at = (x + offset[0], y + offset[1], offset[2])
+            if form == 'LWO2':
+                return classic_surface(name, at, **kw)
+            if form == 'LWOB':
+                return lwob_surface(name, at, **kw)
+            file = kw.get('file', 'rg')
+            kind = 'Image' if file == 'rg' else 'NormalMap'
+            args = {k: v for k, v in kw.items() if k != 'file'}
+            return surface(name, [pbr(), node(kind, file=f'Images/{file}.png',
+                                              position=at, **args)],
+                           [SHADE, (P, 'Color', I, 'Color') if kind == 'Image'
+                            else (P, 'Normal', N, 'Normal')])
+        return make
+
+    def white(name, x, y):
+        if form == 'LWO2':
+            return classic_surface(name)
+        if form == 'LWOB':
+            return lwob_surface(name)
+        return surface(name, [pbr(Color=(0.5, 0.5, 0.5))], [SHADE])
+    side, top = (-1.8, 0), (0, 1.8)
+    out = [('white', 1, white, None, TILT)]
+    for axis in range(3):
+        out.append((f'planar {"xyz"[axis]}', 1, picture(axis=axis), None, TILT))
+    if form == 'LWOB':
+        return out
+    turn = (0.7, 0.25, 0.15)
+    for axis in range(3):
+        a = 'xyz'[axis]
+        out += [(f'planar {a} turned', 1, picture(axis=axis, rotation=turn), None, TILT),
+                (f'cylindrical {a}', 1, picture(projection=cylindrical, axis=axis), None, TILT),
+                (f'spherical {a}', 1, picture(projection=spherical, axis=axis), None, TILT)]
+    out += [('white side', 1, white, None, side),
+            ('cubic side', 1, picture(projection=cubic), None, side),
+            ('white top', 1, white, None, top),
+            ('cubic top', 1, picture(projection=cubic), None, top)]
+    if not classic:
+        for wrap, mode in enumerate(('reset', 'repeat', 'mirror', 'edge')):
+            out.append((f'tiling {mode}', 1, picture(
+                axis=2, scale=(0.5, 0.5, 0.5), offset=(0, 0, 0), wrap=wrap,
+                background=(0.1, 0.1, 0.1)), None, TILT))
+        out += [('normal y', 1, picture(file='red', axis=1), None, TILT),
+                ('normal z', 1, picture(file='green', axis=2), None, TILT)]
+    return out
+
+
+def sub(cid, data):
+    return cid.encode() + struct.pack('>H', len(data)) + data + b'\0' * (len(data) & 1)
+
+
+def classic_surface(name, at=None, projection=0, axis=2, scale=(1, 1, 1), rotation=(0, 0, 0)):
+    """LWO2 surface, with the picture as a texture layer if `at` is given."""
+    def vec(v):
+        return struct.pack('>fffH', *v, 0)
+    data = sub('COLR', vec((0.5, 0.5, 0.5))) + sub('DIFF', struct.pack('>fH', 1, 0))
+    if at:
+        data += sub('BLOK', sub('IMAP', b'\x80\0' + sub('CHAN', b'COLR') + sub('ENAB', b'\0\1')
+                                + sub('OPAC', struct.pack('>HfH', 0, 1, 0)))
+                    + sub('TMAP', sub('CNTR', vec(at)) + sub('SIZE', vec(scale))
+                          + sub('ROTA', vec(rotation)) + sub('OREF', s0('(none)'))
+                          + sub('FALL', b'\0\0' + vec((0, 0, 0))) + sub('CSYS', b'\0\0'))
+                    + sub('PROJ', struct.pack('>H', projection))
+                    + sub('AXIS', struct.pack('>H', axis)) + sub('IMAG', b'\0\1')
+                    + sub('WRAP', b'\0\1\0\1') + sub('WRPW', struct.pack('>fH', 1, 0))
+                    + sub('WRPH', struct.pack('>fH', 1, 0)) + sub('PIXB', b'\0\1'))
+    return chunk('SURF', s0(name) + s0('') + data)
+
+
+def lwob_surface(name, at=None, projection=0, axis=2, scale=(1, 1, 1)):
+    """LightWave 5 surface, with a planar colour picture if `at` is given."""
+    data = (sub('COLR', bytes((128, 128, 128, 0))) + sub('FLAG', b'\0\0')
+            + sub('VDIF', struct.pack('>f', 1)))
+    if at:
+        data += (sub('CTEX', s0('Planar Image Map')) + sub('TIMG', s0('Images/rg.png'))
+                 + sub('TWRP', b'\0\2\0\2') + sub('TFLG', struct.pack('>H', 1 << axis | 32))
+                 + sub('TSIZ', struct.pack('>fff', *scale))
+                 + sub('TCTR', struct.pack('>fff', *at)))
+    return chunk('SURF', s0(name) + data)
+
+
+def write_classic(path, quads, surfaces, form):
+    """LWO2 or LWOB object."""
+    names = list(dict.fromkeys(q[0] for q in quads))
+    if form == 'LWO2':
+        write_lwo(path, quads, [chunk('CLIP', u4(1) + sub('STIL', s0('Images/rg.png')))] + surfaces)
+        with open(path, 'rb') as f:
+            data = f.read().replace(b'LWO3', b'LWO2', 1)
+    else:
+        pts = b''.join(struct.pack('>fff', *p) for _, c in quads for p in c)
+        pol = b''.join(struct.pack('>6H', 4, *range(n * 4, n * 4 + 4), names.index(name) + 1)
+                       for n, (name, _) in enumerate(quads))
+        data = chunk('FORM', b'LWOB' + chunk('PNTS', pts) + chunk('SRFS', b''.join(map(s0, names)))
+                     + chunk('POLS', pol) + b''.join(surfaces))
+    with open(path, 'wb') as f:
+        f.write(data)
+
+
+def write(root, rows=None, form='LWO3'):
+    """rows: (name, width, nodes, links[, slope]); nodes may be a function of
+    (name, centre x, centre y) that returns the finished surface."""
     for d in ('Objects', 'Scenes', 'Images'):
         os.makedirs(os.path.join(root, d), exist_ok=True)
 
@@ -254,21 +429,32 @@ def write(root):
     picture('up', 8, 256, lambda x, y: (255 - y,) * 3)
     picture('red', 8, 8, lambda x, y: (191, 128, 238))        # leaning 30 degrees
     picture('green', 8, 8, lambda x, y: (128, 191, 238))
+    picture('rg', 128, 128, lambda x, y: (x, 127 - y, 60))
+    for n in (15, 20, 40, 45, 50, 60):
+        picture(f'grey{n}', 8, 8, lambda x, y: (round(n * 2.55),) * 3)
+    picture('grey40alpha', 8, 8, lambda x, y: (102, 102, 102, 64))
 
     quads, surfs, rects = [], [], []
     x = y = 0.0
-    for name, w, nodes, links in panels():
+    for name, w, nodes, links, *slope in rows or panels():
         if x + w > 7:
             x, y = 0.0, y - 1.4
-        quads.append((name, [(x, y, 0), (x, y + 1, 0), (x + w, y + 1, 0), (x + w, y, 0)]))
-        surfs.append(surface(name, nodes, links))
+        dx, dy = slope[0] if slope else (0, 0)
+        quads.append((name, [(x + a * w, y + b, dx * (a - 0.5) * w + dy * (b - 0.5))
+                             for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))]))
+        surfs.append(nodes(name, x + w / 2, y + 0.5) if callable(nodes)
+                     else surface(name, nodes, links))
         rects.append([name, x, y, w])
         if name.endswith('wall'):
             quads.append(('plain', [(x + w, y, 0), (x + w, y + 1, 0),
                                     (x + w, y + 1, -1), (x + w, y, -1)]))
             x += 2.0
         x += w + 0.3
-    write_lwo(os.path.join(root, 'Objects', 'nodetest.lwo'), quads, surfs)
+    path = os.path.join(root, 'Objects', 'nodetest.lwo')
+    if form == 'LWO3':
+        write_lwo(path, quads, surfs)
+    else:
+        write_classic(path, quads, surfs, form)
     width, height, cx, cy, distance, zoom = 900, 640, 3.4, y / 2 + 0.5, 30, 8
     with open(os.path.join(root, 'Scenes', 'nodetest.lws'), 'w', newline='\r\n') as f:
         f.write(scene(width, height, cx, cy, distance, zoom))
@@ -278,5 +464,31 @@ def write(root):
                     w * s, s] for n, a, b, w in rects], f)
 
 
+SETS = {'nodes': (panels, 'LWO3'), 'layers': (layer_panels, 'LWO3'),
+        'projections': (projection_panels, 'LWO3'),
+        'projections-lwo2': (lambda: projection_panels('LWO2'), 'LWO2'),
+        'projections-lwob': (lambda: projection_panels('LWOB'), 'LWOB')}
+
+
+def read_panels(pixels, rects):
+    """{panel: [[r, g, b] in the middle and near each corner]} of a render,
+    relative to the white panel of the same slope (which is 0.5) or the plain
+    one (0.4). pixels: rows from the top, at any size."""
+    k = len(pixels) / 640
+    found, unit = {}, 1.0
+    for name, cx, cy, w, s in rects:
+        spots = []
+        for a, b in ((0, 0), (-0.3, -0.3), (0.3, -0.3), (-0.3, 0.3), (0.3, 0.3)):
+            x, y = (cx + a * w) * k, (cy + b * s) * k
+            r = max(1, round(3 * k))
+            spots.append(pixels[int(y) - r:int(y) + r + 1, int(x) - r:int(x) + r + 1, :3].mean((0, 1)))
+        if name.startswith(('white', 'plain')):
+            unit = spots[0].mean() / (0.5 if name.startswith('white') else 0.4)
+        found[name] = [[round(float(c / unit), 3) for c in p] for p in spots]
+    return found
+
+
 if __name__ == '__main__':
-    write(os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else 'nodetest'))
+    kind = sys.argv[2] if len(sys.argv) > 2 else 'nodes'
+    make, version = SETS[kind]
+    write(os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else 'nodetest'), make(), version)

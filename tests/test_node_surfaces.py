@@ -200,21 +200,26 @@ LIGHTWAVE = {
     'add': (2.009, .03), 'occlusion 0.2 m wall': (1.128, .02), 'occlusion wall': (.924, .05)}
 
 
-@needs_bpy
-def test_panels_match_lightwave(panels):
+def render(root, percent=50):
+    """Render the current scene: pixel rows from the top."""
     import numpy as np
     scene = bpy.context.scene
     scene.render.engine = 'CYCLES'
     scene.cycles.samples = 16
     scene.cycles.use_denoising = False
-    scene.render.resolution_percentage = 50
+    scene.render.resolution_percentage = percent
     scene.render.image_settings.file_format = 'PNG'
-    scene.render.filepath = str(panels / 'blender.png')
+    scene.render.filepath = str(root / 'blender.png')
     bpy.ops.render.render(write_still=True)
-    img = bpy.data.images.load(str(panels / 'blender.png'))
+    img = bpy.data.images.load(str(root / 'blender.png'))
     img.colorspace_settings.name = 'Non-Color'
     w, h = img.size
-    px = np.array(img.pixels[:]).reshape(h, w, -1)[::-1, :, :3]
+    return np.array(img.pixels[:]).reshape(h, w, -1)[::-1, :, :3]
+
+
+@needs_bpy
+def test_panels_match_lightwave(panels):
+    px = render(panels)
     got = {}
     for name, cx, cy, width, metre in json.loads((panels / 'rects.json').read_text()):
         cx, cy, width, metre = cx / 2, cy / 2, width / 2, metre / 2
@@ -223,3 +228,48 @@ def test_panels_match_lightwave(panels):
     off = {n: round(float(got[n] / got['plain']), 3) for n, (want, tol) in LIGHTWAVE.items()
            if abs(got[n] / got['plain'] - want) > tol}
     assert not off
+
+
+# LightWave 2019's renders of the other panel sets, read at five points each
+with open(os.path.join(ROOT, 'tests', 'fixtures', 'lightwave_pictures.json')) as _f:
+    PICTURES = json.load(_f)
+
+
+@needs_bpy
+@pytest.mark.parametrize('kind', PICTURES)
+def test_pictures_match_lightwave(kind, tmp_path):
+    """Opacity, backgrounds, blending, Vec Mul and every projection, for
+    nodes and for the classic layers of LWO2 and LWOB objects."""
+    from lightwave_scene_importer import build_blender
+    make, version = nt.SETS[kind]
+    nt.write(str(tmp_path), make(), version)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    build_blender.import_lws(str(tmp_path / 'Scenes' / 'nodetest.lws'), content_dir=str(tmp_path))
+    got = nt.read_panels(render(tmp_path, 100), json.loads((tmp_path / 'rects.json').read_text()))
+    off = {name: round(worst, 3) for name, spots in PICTURES[kind].items()
+           if (worst := max(abs(a - b) for p, q in zip(spots, got[name])
+                            for a, b in zip(p, q))) > 0.035}
+    assert not off
+
+
+@needs_bpy
+def test_vec_mul_by_unsupported_node_keeps_the_picture(tmp_path):
+    mat, b = build(tmp_path, [nt.pbr(), nt.node('Vec Mul'), nt.node('Mystery'),
+                              nt.node('Image', file='Images/c.png')],
+                   [nt.SHADE, (nt.P, 'Color', 'Vec Mul (1)', 'Result'),
+                    ('Vec Mul (1)', 'A', nt.I, 'Color'), ('Vec Mul (1)', 'B', 'Mystery (1)', 'Out')])
+    mul = next(n for n in of_type(mat, 'VECT_MATH') if n.operation == 'MULTIPLY')
+    assert mul.inputs[0].links and tuple(mul.inputs[1].default_value) == (1, 1, 1)
+    assert 'Mystery' in b.unsupported
+
+
+@needs_bpy
+def test_background_of_a_data_picture_is_data(tmp_path):
+    (tmp_path / 'Images').mkdir()
+    for name in 'ab':
+        nt.write_png(str(tmp_path / 'Images' / f'{name}.png'), 2, 2, lambda x, y: (9, 9, 9))
+    mat, _ = build(tmp_path, [nt.pbr(), nt.node('Image', file='Images/a.png', opacity=0.5),
+                              nt.node('Image', file='Images/b.png', name='B')],
+                   [nt.SHADE, (nt.P, 'Roughness', nt.I, 'Luma'), (nt.I, 'Bg Color', 'B', 'Color')],
+                   linear_8bit=False)
+    assert [n.image.colorspace_settings.name for n in of_type(mat, 'TEX_IMAGE')] == ['Non-Color'] * 2

@@ -19,6 +19,7 @@ from .content import UDIM
 
 try:
     import bpy
+    from mathutils import Matrix, Vector
 except ImportError:     # surfaces can be read without Blender (tools/check_scene.py)
     bpy = None
 
@@ -178,7 +179,11 @@ class LWNode:
         img['projection'] = _u4(imap) if imap else 5
         iaxs = _find(t, 'IAXS')
         img['axis'] = _u4(iaxs) if iaxs else 0
-        img['invert'] = bool(_u4(_find(t, 'IINV') or b'\0\0\0\0'))
+        img['invert'] = bool(_u4(_find(t, 'INCR') or b'\0\0\0\0'))
+        img['invert_alpha'] = bool(_u4(_find(t, 'IINV') or b'\0\0\0\0'))
+        img['blend'] = _u4(_find(t, 'IMOD') or b'\0\0\0\0')
+        img['falloff'] = bool(_u4(_find(t, 'IFOT') or b'\0\0\0\0'))
+        img['reference'] = _s(_find(t, 'IREF') or b'')
         img['opacity'] = _vprm(t, 'IOPC', 1.0)
         img['background'] = _vprm(t, 'IBGC', (0.0, 0.0, 0.0))
         img['scale'] = _vprm(t, 'ISCL', (1.0, 1.0, 1.0))
@@ -391,6 +396,14 @@ BUMP_GAMMA = 2.3
 BUMP_SLOPE = 0.044
 BUMP_FLATTEN = 0.21
 OCCLUSION_OPEN = 1.128
+
+# The Image node's Mapping numbers, as layers.py's (the classic layers' order
+# differs), and its Blending and U/V Tiling modes
+_PROJECTIONS = {0: layers.PLANAR, 1: layers.SPHERICAL, 2: layers.CYLINDRICAL,
+                3: layers.FRONT, 4: layers.CUBIC}
+_BLENDS = {0: 'MIX', 1: 'ADD', 2: 'SUBTRACT', 3: 'MULTIPLY', 4: 'SCREEN', 5: 'DARKEN',
+           6: 'LIGHTEN', 7: 'DIFFERENCE'}
+_TILINGS = {0: 'CLIP', 1: 'REPEAT', 2: 'MIRROR', 3: 'EXTEND'}
 
 # LightWave Principled BSDF input -> (Blender input, converter)
 _PRINCIPLED = {
@@ -700,6 +713,9 @@ class MaterialBuilder:
                     continue
                 src_bl = make(s, x - 400)
                 if src_bl is None:
+                    if lw.server == 'Vec Mul' and dsti in made[name]['inputs']:
+                        # a source that can't be converted must not blacken it
+                        made[name]['inputs'][dsti][0].default_value = (1.0, 1.0, 1.0)
                     continue
                 self._connect(nt, src_bl, so, made[name], lw, dsti, y)
                 y -= 220
@@ -906,6 +922,110 @@ class MaterialBuilder:
         return {'node': out and out.node, 'outputs': {'Material': out} if out else {},
                 'inputs': {}, 'socket_out': out}
 
+    @staticmethod
+    def _projection(img):
+        """Projection settings of an Image or NormalMap node for layers.py."""
+        return {'node': True, 'projection': _PROJECTIONS.get(img['projection'], layers.FRONT),
+                'axis': img['axis'], 'uv': img['uv'], 'center': img['position'],
+                'size': tuple(c or 1.0 for c in img['scale']), 'rotation': img['rotation'],
+                'repeat': (img['u_repeat'], img['v_repeat'])}
+
+    def _planar_normal(self, nt, img, color, x):
+        """Normal socket of a NormalMap node with planar projection.
+
+        Blender's Normal Map node needs a UV map; here red and green lean the
+        normal along the lines of equal v and u on the surface. Measured
+        against LightWave 2019 on tilted panels."""
+        layer = self._projection(img)
+        # the picture's axes in object space: texture axes turned back
+        s, t = {0: ((0, 1, 0), (0, 0, 1)), 1: ((1, 0, 0), (0, 1, 0))}.get(
+            img['axis'], ((1, 0, 0), (0, 0, 1)))
+        s, t = Vector(s), Vector(t)
+        for axis, angle in reversed(layers.LayerStack.rotation_steps(layer)):
+            turn = Matrix.Rotation(-angle, 3, axis[0])
+            s, t = turn @ s, turn @ t
+
+        def vec(op, a, b=None, scale=None):
+            n = nt.nodes.new('ShaderNodeVectorMath')
+            n.operation = op
+            n.location = (x + 300, -400)
+            for key, v in ((0, a), (1, b), ('Scale', scale)):
+                if hasattr(v, 'is_output'):
+                    nt.links.new(v, n.inputs[key])
+                elif v is not None:
+                    n.inputs[key].default_value = v
+            return n.outputs['Value' if op == 'DOT_PRODUCT' else 'Vector']
+
+        def world(v):
+            n = nt.nodes.new('ShaderNodeVectorTransform')
+            n.location = (x + 100, -400)
+            n.vector_type, n.convert_from, n.convert_to = 'VECTOR', 'OBJECT', 'WORLD'
+            n.inputs[0].default_value = v
+            return n.outputs[0]
+
+        k = max(0.0, img['amplitude'])
+        sep = nt.nodes.new('ShaderNodeSeparateXYZ')
+        sep.location = (x + 300, -150)
+        # colour to direction, and the strength: (2r - 1) k, (2g - 1) k, 1 + (2b - 2) k
+        nt.links.new(vec('ADD', vec('MULTIPLY', color, (2 * k,) * 3),
+                         (-k, -k, 1 - 2 * k)), sep.inputs[0])
+        geo = nt.nodes.new('ShaderNodeNewGeometry')
+        geo.location = (x + 100, -550)
+        own = geo.outputs['Normal']
+        s, t = world(s), world(t)
+        sign = nt.nodes.new('ShaderNodeMath')
+        sign.operation = 'SIGN'
+        nt.links.new(vec('DOT_PRODUCT', own, vec('CROSS_PRODUCT', s, t)), sign.inputs[0])
+        along_u = vec('SCALE', vec('NORMALIZE', vec('CROSS_PRODUCT', t, own)), scale=sep.outputs[0])
+        along_v = vec('SCALE', vec('NORMALIZE', vec('CROSS_PRODUCT', own, s)), scale=sep.outputs[1])
+        lean = vec('SCALE', vec('ADD', along_u, along_v), scale=sign.outputs[0])
+        return vec('NORMALIZE', vec('ADD', lean, vec('SCALE', own, scale=sep.outputs[2])))
+
+    def _over_background(self, nt, img, res, links, color, alpha, see_through, x):
+        """Lay an Image node's picture over its background, as LightWave
+        does: opacity (the wired one, if any) times the picture's alpha
+        mixes them, without limits, by the node's blending mode. Returns the
+        (colour, alpha) sockets."""
+        wired = {i for _, i, _, _ in links}
+        opacity = img.get('opacity', 1.0)
+        blend = img.get('blend', 0)
+        if not (wired & {'Opacity', 'Bg Color'} or see_through or blend
+                or abs(opacity - 1.0) > 1e-4):
+            return color, None
+        if see_through and img.get('invert_alpha'):
+            inv = nt.nodes.new('ShaderNodeMath')
+            inv.operation = 'SUBTRACT'
+            inv.location = (x + 200, 250)
+            inv.inputs[0].default_value = 1.0
+            nt.links.new(alpha, inv.inputs[1])
+            alpha = inv.outputs[0]
+        amount = nt.nodes.new('ShaderNodeMath')
+        amount.operation = 'MULTIPLY'
+        amount.label = 'LW opacity'
+        amount.location = (x + 350, 250)
+        amount.inputs[0].default_value = opacity
+        if see_through:
+            nt.links.new(alpha, amount.inputs[1])
+        else:
+            amount.inputs[1].default_value = 0.0 if img.get('invert_alpha') else 1.0
+        if blend not in _BLENDS:
+            self.unsupported.add(f'Image node blending mode {blend} (as normal)')
+        mix = nt.nodes.new('ShaderNodeMix')
+        mix.data_type = 'RGBA'
+        mix.blend_type = _BLENDS.get(blend, 'MIX')
+        mix.clamp_factor = mix.clamp_result = False
+        mix.label = 'LW background'
+        mix.location = (x + 500, 150)
+        socks = {s.identifier: s for s in mix.inputs}
+        nt.links.new(amount.outputs[0], socks['Factor_Float'])
+        bg = img.get('background', (0.0, 0.0, 0.0))
+        socks['A_Color'].default_value = (*(bg if isinstance(bg, tuple) else (bg,) * 3), 1.0)
+        nt.links.new(color, socks['B_Color'])
+        res['inputs']['Opacity'] = (amount.inputs[0], None)
+        res['inputs']['Bg Color'] = (socks['A_Color'], None)
+        out = next(o for o in mix.outputs if o.identifier == 'Result_Color')
+        return out, amount.outputs[0]
+
     def _image_texture(self, nt, lw, x, bimg):
         """Image Texture node with the projection of an Image or NormalMap."""
         img = lw.image
@@ -915,7 +1035,7 @@ class MaterialBuilder:
         if bimg is not None:
             n.image = bimg
         n.interpolation = 'Closest' if not img.get('pixel_blend', True) else 'Linear'
-        n.extension = 'REPEAT' if img.get('u_tile', 1) == 1 else 'EXTEND'
+        n.extension = _TILINGS.get(img.get('u_tile', 1), 'REPEAT')
         if img.get('projection', 5) == 5:
             if img.get('uv'):
                 uv = nt.nodes.new('ShaderNodeUVMap')
@@ -931,19 +1051,14 @@ class MaterialBuilder:
                     vec = mp.outputs['Vector']
                 nt.links.new(vec, n.inputs['Vector'])
         else:
-            # planar / cylindrical / spherical / cubic: object-space box
-            tc = nt.nodes.new('ShaderNodeTexCoord')
-            mp = nt.nodes.new('ShaderNodeMapping')
-            tc.location = (x - 450, -150)
-            mp.location = (x - 250, -150)
-            sx, sy, sz = img.get('scale', (1, 1, 1))
-            px, py, pz = img.get('position', (0, 0, 0))
-            mp.inputs['Location'].default_value = (-px / (sx or 1), -pz / (sz or 1), -py / (sy or 1))
-            mp.inputs['Scale'].default_value = (1 / (sx or 1), 1 / (sz or 1), 1 / (sy or 1))
-            nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
-            nt.links.new(mp.outputs['Vector'], n.inputs['Vector'])
-            n.projection = 'BOX' if img.get('projection') == 3 else 'FLAT'
-            self.unsupported.add('non-UV image projection (approximated)')
+            extension = n.extension
+            layers.LayerStack(self, nt, None, None).image_coords(self._projection(img), n)
+            n.extension = extension
+            self.uses_position = True
+            if img['falloff']:
+                self.unsupported.add('falloff of a projected picture')
+            if img['reference']:
+                self.unsupported.add('reference object of a projected picture')
         return n
 
     def _make_node(self, nt, lw, x, surf, obj_dir):
@@ -1053,15 +1168,21 @@ class MaterialBuilder:
                         c = inv.outputs[0]
                     nt.links.new(c, com.inputs[i])
                 color = com.outputs[0]
+            res['is_normal'] = True
+            if img['projection'] == 0:
+                res['outputs'] = {'Normal': self._planar_normal(nt, img, color, x)}
+                return res
+            if img['projection'] != 5:
+                self.unsupported.add('normal map projection other than UV or planar')
+                return None
             nm = nt.nodes.new('ShaderNodeNormalMap')
             nm.label = lw.name
             nm.location = (x + 420, -150)
             nm.inputs['Strength'].default_value = max(0.0, img['amplitude'])
-            if img.get('projection', 5) == 5 and img.get('uv'):
+            if img.get('uv'):
                 nm.uv_map = img['uv']
             nt.links.new(color, nm.inputs['Color'])
             res['node'] = nm
-            res['is_normal'] = True
             res['outputs'] = {'Normal': nm.outputs['Normal']}
             return res
 
@@ -1083,27 +1204,35 @@ class MaterialBuilder:
             # no image assigned: LightWave outputs the background colour
             bg = (lw.image or {}).get('background', (0.0, 0.0, 0.0))
             bg = bg if isinstance(bg, tuple) else (bg, bg, bg)
-            rgb = nt.nodes.new('ShaderNodeRGB')
+            rgb = nt.nodes.new('ShaderNodeMix')            # passes A on
+            rgb.data_type = 'RGBA'
             rgb.label = lw.name + ' (no image)'
             rgb.location = (x, 0)
-            rgb.outputs[0].default_value = (bg[0], bg[1], bg[2], 1.0)
+            rgb.inputs['Factor'].default_value = 0.0
+            back = next(i for i in rgb.inputs if i.identifier == 'A_Color')
+            back.default_value = (bg[0], bg[1], bg[2], 1.0)
+            out = next(o for o in rgb.outputs if o.identifier == 'Result_Color')
+            res['inputs'] = {'Bg Color': (back, None)}
             bw = nt.nodes.new('ShaderNodeRGBToBW')
             bw.location = (x + 200, -80)
-            nt.links.new(rgb.outputs[0], bw.inputs['Color'])
+            nt.links.new(out, bw.inputs['Color'])
             res['node'] = rgb
-            res['outputs'] = {'Color': rgb.outputs[0], 'Luma': bw.outputs['Val'],
-                              'Alpha': bw.outputs['Val'], 'Result': rgb.outputs[0]}
+            res['outputs'] = {'Color': out, 'Luma': bw.outputs['Val'],
+                              'Alpha': bw.outputs['Val'], 'Result': out}
             return res
 
         if s == 'Image':
             img = lw.image or {}
-            data_hint = False
-            # Is the image used for data (Luma/Alpha into roughness etc.)?
-            for dst, dsti, src, so in surf.links:
-                if src == lw.name and so in ('Luma', 'Alpha') or \
-                        (src == lw.name and dsti in ('Roughness', 'Metallic', 'Normal',
-                                                     'Specular')):
-                    data_hint = True
+
+            def is_data(name, seen=()):
+                """Is the image used for data (Luma/Alpha into roughness etc.),
+                also as the background of one that is?"""
+                return any(src == name and (
+                    so in ('Luma', 'Alpha')
+                    or dsti in ('Roughness', 'Metallic', 'Normal', 'Specular')
+                    or (dsti == 'Bg Color' and dst not in seen and is_data(dst, (*seen, name))))
+                    for dst, dsti, src, so in surf.links)
+            data_hint = is_data(lw.name)
             bimg = self.image(img.get('path'), data=data_hint, hint_dir=obj_dir)
             n = self._image_texture(nt, lw, x, bimg)
             color = n.outputs['Color']
@@ -1112,17 +1241,36 @@ class MaterialBuilder:
                 inv.location = (x + 200, 80)
                 nt.links.new(color, inv.inputs['Color'])
                 color = inv.outputs['Color']
+            picture = color
+            # an alpha channel, or nothing around the picture, shows the background
+            see_through = bimg is not None and (
+                n.extension == 'CLIP' or bimg.depth in (32, 64, 128))
+            color, alpha = self._over_background(
+                nt, img, res, [l for l in surf.links if l[0] == lw.name],
+                color, n.outputs['Alpha'], see_through, x)
             bw = nt.nodes.new('ShaderNodeRGBToBW')
             bw.location = (x + 200, -80)
             nt.links.new(color, bw.inputs['Color'])
             res['node'] = n
             res['outputs'] = {'Color': color, 'Luma': bw.outputs['Val'],
-                              'Alpha': n.outputs['Alpha'], 'Result': color}
+                              'Alpha': alpha or n.outputs['Alpha'], 'Result': color}
             # bump wired into the node adds to its own
             outs = [(s2, o2) for d2, i2, s2, o2 in surf.links
                     if s2 == lw.name and o2 == 'Bump']
             if outs and bimg is not None:
-                res['bumps'] = [self._image_bump(nt, img, color, data_hint, x)]
+                res['bumps'] = [self._image_bump(nt, img, picture, data_hint, x)]
+            return res
+
+        if s == 'Vec Mul':
+            n = nt.nodes.new('ShaderNodeVectorMath')
+            n.operation = 'MULTIPLY'
+            n.label = lw.name
+            n.location = (x, 0)
+            for i, (name, key) in enumerate((('A', 'VMLA'), ('B', 'VMLB'))):
+                n.inputs[i].default_value = _vprm(lw.ndta, key, (0.0, 0.0, 0.0))
+                res['inputs'][name] = (n.inputs[i], None)
+            res['node'] = n
+            res['outputs'] = {'Result': n.outputs[0]}
             return res
 
         if s == 'Incidence':
