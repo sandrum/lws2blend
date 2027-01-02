@@ -28,7 +28,7 @@ from .bones import build_armature
 from .layers import POSITION_ATTR, WEIGHT_ATTR
 from .ik import apply_object_ik, find_goals
 from .materials import MaterialBuilder, read_surfaces
-from .lights import make_light, setup_world, setup_render, uses_radiosity
+from .lights import legacy_gain, make_light, setup_world, setup_render, uses_radiosity
 
 
 def lw_to_bl(v):
@@ -95,6 +95,9 @@ def _build_mesh(name, layer, polys_idx, pivot, tags, uv_names):
             if uv is not None:
                 uvs[li] = uv
         lay = me.uv_layers.new(name=uvname)
+        if lay is None:                     # Blender has room for 8
+            _log(f'  {me.name}: UV map {uvname!r} left out (Blender holds 8 per mesh)')
+            continue
         lay.data.foreach_set('uv', uvs.ravel())
 
     # custom normals (LightWave NORM vertex maps)
@@ -381,6 +384,7 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
     matb = MaterialBuilder(resolver, linear_8bit=(cs8.lower() == 'linear') and match_color,
                            log=_log, ambient=ambient,
                            classic_diffuse=match_color,
+                           srgb_data=cs8.lower() != 'linear' and match_color,
                            radiosity=uses_radiosity(sc) or not match_color) if build_materials else None
     cache = MeshCache(resolver, matb)
     fps = sc.fps
@@ -460,7 +464,8 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
         elif it.kind == 'light':
             if import_lights:
                 ob = bpy.data.objects.new(it.name or 'Light', make_light(
-                    it, log=_log, t=frame / fps, frame_range=frame_range, fps=fps))
+                    it, log=_log, t=frame / fps, frame_range=frame_range, fps=fps,
+                    gain=legacy_gain(sc) if match_color else 1.0))
             else:
                 ob = bpy.data.objects.new(it.name or 'Light', None)
                 ob.empty_display_type = 'SINGLE_ARROW'
@@ -578,6 +583,7 @@ def import_lws(lws_path, content_dir=None, frame=None, subdiv_render=None,
         setup_world(scene, sc, resolver, log=_log,
                     linear_8bit=bool(matb and matb.linear_8bit))
         setup_render(scene, sc, log=_log)
+    link_references(cache.materials.values(), sc, bl_of, _log)
     if matb and matb.classic_diffuse:
         _classic_glossy_visibility(scene, coll, _log)
 
@@ -639,7 +645,6 @@ def _classic_glossy_visibility(scene, coll, log):
         if ob.type == 'MESH':
             ob.visible_glossy = False
     w = scene.world
-    _classic_backdrop_light(w)
     # LightWave's specular highlight sees lights only. Cycles' glossy lobe
     # would also pick up the backdrop, which washes out dark and shiny
     # surfaces (a black, 100% specular part came out mid grey). Reflections
@@ -662,31 +667,51 @@ def _classic_glossy_visibility(scene, coll, log):
         + (' (backdrop hidden from them too)' if hide_backdrop else ''))
 
 
-def _classic_backdrop_light(w):
-    """Classic diffuse is scaled by pi for lights (see materials), but the
-    backdrop lights surfaces physically in LightWave radiosity. So the
-    backdrop is 1/pi as bright to diffuse rays, and unchanged to the camera
-    and to reflections."""
-    if not (w and w.node_tree):
-        return
-    nt = w.node_tree
-    out = next((n for n in nt.nodes if n.bl_idname == 'ShaderNodeOutputWorld'), None)
-    if not (out and out.inputs['Surface'].links):
-        return
-    src = out.inputs['Surface'].links[0].from_socket
-    dim = nt.nodes.new('ShaderNodeMixShader')
-    dim.inputs['Fac'].default_value = 1.0 - 1.0 / math.pi
-    nt.links.new(src, dim.inputs[1])                   # second input empty: black
-    lp = nt.nodes.new('ShaderNodeLightPath')
-    keep = nt.nodes.new('ShaderNodeMath')
-    keep.operation = 'MAXIMUM'
-    nt.links.new(lp.outputs['Is Camera Ray'], keep.inputs[0])
-    nt.links.new(lp.outputs['Is Glossy Ray'], keep.inputs[1])
-    mix = nt.nodes.new('ShaderNodeMixShader')
-    nt.links.new(keep.outputs[0], mix.inputs['Fac'])
-    nt.links.new(dim.outputs[0], mix.inputs[1])
-    nt.links.new(src, mix.inputs[2])
-    nt.links.new(mix.outputs[0], out.inputs['Surface'])
+def link_references(mats, sc, bl_of, log):
+    """Fill in the textures projected from a reference item, as it is at the
+    imported frame. Measured in LightWave 2019: with the item at T, turned R
+    and scaled S, a texture centred at C is centred at T + R^-1 (S C) in the
+    surface's own object, and turned by R^-1 and multiplied by S after its
+    own size. Without the item the texture's own placement stands."""
+    items = {}
+
+    def lw_name(it):
+        if it.kind != 'object' or it.name or not it.path:
+            return it.name or ''
+        stem = os.path.splitext(os.path.basename(it.path.replace('\\', '/')))[0]
+        return f'{stem}:Layer{it.layer}'
+    names = [lw_name(it) for it in sc.items]
+    for it, name in zip(sc.items, names):
+        if it.id in bl_of:
+            # LightWave leaves the layer out of the name of a one-layer object
+            base, colon, layer = name.rpartition(':Layer')
+            if colon and layer == '1' and not any(
+                    n and n != name and n.startswith(base + ':Layer') for n in names):
+                name = base
+            items.setdefault(name, bl_of[it.id])
+            if ':Layer' not in bl_of[it.id].name:       # a layer with a name
+                items.setdefault(bl_of[it.id].name, bl_of[it.id])
+    moving = set()
+    bpy.context.view_layer.update()
+    for m in mats:
+        for n in m.node_tree.nodes if m and m.node_tree else ():
+            name = n.get('lw_reference')
+            if not name or name not in items:
+                continue
+            ob = items[name]
+            loc, rot, size = ob.matrix_world.decompose()
+            back = rot.inverted()
+            if n.bl_idname == 'ShaderNodeMapping':
+                n.inputs['Rotation'].default_value = back.to_euler('XYZ')
+            elif n.operation == 'MULTIPLY':
+                n.inputs[1].default_value = size
+            else:
+                n.inputs[1].default_value = loc + back @ (
+                    size * Vector(n.inputs[1].default_value))
+            if ob.animation_data and ob.animation_data.action:
+                moving.add(name)
+    for name in sorted(moving):
+        log(f'  textures projected from {name!r} stay where they are at the imported frame')
 
 
 def _ambient_light(sc):

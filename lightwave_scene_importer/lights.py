@@ -8,6 +8,7 @@ LightWave intensity of I gives irradiance I at:
   - falling linearly to 0 at Range                (Linear)
   - I * Range / d         (Inverse Distance)
   - I * Range^2 / d^2     (Inverse Distance Squared, and LightWave 2019's On)
+Scenes from before LightWave 2018 get pi times that (see legacy_gain).
 EEVEE ignores light node trees; those lights then fall off physically.
 """
 import math
@@ -69,7 +70,14 @@ def _block_param(body, block):
     return None
 
 
-def make_light(item, log=print, t=0.0, frame_range=None, fps=30.0):
+def legacy_gain(sc):
+    """LightWave 2018+ shades physically (1/pi), and makes the lights of
+    scenes from earlier versions pi times stronger to keep their look
+    ("Adjusting Legacy Lights", measured for every light type)."""
+    return math.pi if getattr(sc, 'version', 0) < 7 else 1.0
+
+
+def make_light(item, log=print, t=0.0, frame_range=None, fps=30.0, gain=1.0):
     _T[0] = t
     ltype = int(_f(item, 'LightType', 1))
     handler, body = _plugin(item, 'LightHandler')
@@ -82,7 +90,7 @@ def make_light(item, log=print, t=0.0, frame_range=None, fps=30.0):
         log(f'  {name}: dome light approximated as area light')
     ld = bpy.data.lights.new(name, btype)
     col = _vec(item, 'LightColor', (1, 1, 1))
-    inten = _f(item, 'LightIntensity', 1.0)
+    inten = _f(item, 'LightIntensity', 1.0)     # as in LightWave, without gain
     ld.color = col
     ld['lw_intensity'] = inten
     ld['lw_type'] = ltype
@@ -106,13 +114,13 @@ def make_light(item, log=print, t=0.0, frame_range=None, fps=30.0):
         return 'color'
 
     if btype == 'SUN':
-        ld.energy = inten
+        ld.energy = inten * gain
         ang = _block_param(body, 'Angle')
         if ang:
             ld.angle = ang
 
         def set_energy(tt):
-            ld.energy = item.value('LightIntensity', tt, 1.0)
+            ld.energy = gain * item.value('LightIntensity', tt, 1.0)
             return 'energy'
         _animate(ld, item, frame_range, fps, [('LightIntensity', set_energy),
                                               ('LightColor', set_color)])
@@ -135,9 +143,12 @@ def make_light(item, log=print, t=0.0, frame_range=None, fps=30.0):
 
     # Power 4*pi*I W: before falloff the light delivers I W/m^2 (intensity
     # lives in the power so it can be animated); the node tree then
-    # applies LightWave's falloff.
+    # applies LightWave's falloff. An area light sends its power out of one
+    # side, strongest straight ahead: pi*I W there.
+    watts = (math.pi if btype == 'AREA' else 4 * math.pi) * gain
+
     def set_energy(tt):
-        ld.energy = 4 * math.pi * item.value('LightIntensity', tt, 1.0)
+        ld.energy = watts * item.value('LightIntensity', tt, 1.0)
         return 'energy'
 
     def set_cone(tt):

@@ -5,6 +5,7 @@ LightWave 2019; its brightness values are in LIGHTWAVE below."""
 import importlib.util
 import json
 import os
+import struct
 import sys
 
 import pytest
@@ -238,7 +239,7 @@ with open(os.path.join(ROOT, 'tests', 'fixtures', 'lightwave_pictures.json')) as
 @needs_bpy
 @pytest.mark.parametrize('kind', PICTURES)
 def test_pictures_match_lightwave(kind, tmp_path):
-    """Opacity, backgrounds, blending, Vec Mul and every projection, for
+    """Opacity, backgrounds, blending, layer stacks, values and projections, for
     nodes and for the classic layers of LWO2 and LWOB objects."""
     from lightwave_scene_importer import build_blender
     make, version = nt.SETS[kind]
@@ -273,3 +274,85 @@ def test_background_of_a_data_picture_is_data(tmp_path):
                    [nt.SHADE, (nt.P, 'Roughness', nt.I, 'Luma'), (nt.I, 'Bg Color', 'B', 'Color')],
                    linear_8bit=False)
     assert [n.image.colorspace_settings.name for n in of_type(mat, 'TEX_IMAGE')] == ['Non-Color'] * 2
+
+
+@needs_bpy
+@pytest.mark.parametrize('server, values', [
+    ('Dielectric', {}), ('Principled BSDF', {'Transparency': 1.0, 'Color': (0.2, 0.4, 0.6)})])
+def test_glass_is_coloured_by_its_depth(tmp_path, server, values):
+    """Transmittance (.8, .5, .3) at 0.1 m: the absorption that leaves that.
+    LightWave 2019 renders 0.1 and 0.2 m boxes as T and T^2."""
+    import math
+    values = {**values, 'Transmittance': (0.8, 0.5, 0.3), 'Transmittance Distance': 0.1}
+    surf = nt.node(server, values) if server == 'Dielectric' else nt.pbr(**values)
+    mat, _ = build(tmp_path, [surf], [('Surface', 'Material', surf[1], 'Material')])
+    fog, = of_type(mat, 'VOLUME_ABSORPTION')
+    density = fog.inputs['Density'].default_value
+    left = [math.exp(-density * (1 - c) * 0.1) for c in fog.inputs['Color'].default_value[:3]]
+    assert left == pytest.approx([0.8, 0.5, 0.3], abs=1e-4)
+    if server != 'Dielectric':              # its colour doesn't tint what is behind
+        mix = of_type(mat, 'BSDF_PRINCIPLED')[0].inputs['Base Color'].links[0].from_node
+        assert mix.inputs['Factor'].default_value == 1.0
+
+
+@needs_bpy
+def test_turbulence(tmp_path):
+    """Turbulence2D's octaves and contrast, and its alpha wired into a picture."""
+    noise = nt.setting_node('Turbulence2D', 'T', MAP=0, FRQ=3.0, CNT=0.5, SML=0.5)
+    mat, b = build(tmp_path, [nt.pbr(), noise],
+                   [nt.SHADE, (nt.P, 'Transparency', 'T', 'Alpha'), (nt.P, 'Color', 'T', 'Color')])
+    n, = of_type(mat, 'TEX_NOISE')
+    assert n.inputs['Detail'].default_value == pytest.approx(3.0)       # four octaves
+    assert n.inputs['Roughness'].default_value == pytest.approx(0.5)
+    bsdf, = of_type(mat, 'BSDF_PRINCIPLED')
+    assert bsdf.inputs['Transmission Weight'].links and bsdf.inputs['Base Color'].links
+    assert not b.unsupported
+
+
+@needs_bpy
+def test_turbulent_noise_sums_its_octaves(tmp_path):
+    noise = nt.setting_node('Turbulent Noise', 'T', OCT=4.0, NOS=2)
+    mat, b = build(tmp_path, [nt.pbr(), noise], [nt.SHADE, (nt.P, 'Color', 'T', 'Color')])
+    assert sorted(n.inputs['Scale'].default_value for n in of_type(mat, 'TEX_NOISE')) == (
+        pytest.approx([1, 2, 4, 8]))
+    assert not b.unsupported
+
+
+@needs_bpy
+@pytest.mark.parametrize('srgb_data, space', [(True, 'sRGB'), (False, 'Non-Color')])
+def test_data_pictures_of_srgb_scenes(tmp_path, srgb_data, space):
+    """LightWave converts every 8-bit picture of an sRGB scene, data too."""
+    (tmp_path / 'Images').mkdir()
+    nt.write_png(str(tmp_path / 'Images' / 'a.png'), 2, 2, lambda x, y: (9, 9, 9))
+    mat, _ = build(tmp_path, [nt.pbr(), nt.node('Image', file='Images/a.png')],
+                   [nt.SHADE, (nt.P, 'Metallic', nt.I, 'Luma')],
+                   linear_8bit=False, srgb_data=srgb_data)
+    assert of_type(mat, 'TEX_IMAGE')[0].image.colorspace_settings.name == space
+
+
+@needs_bpy
+def test_bump_layer_is_as_steep_at_any_size(tmp_path):
+    """Brightness spread of a Turbulence bump, LightWave 2019: 12% at 0.15,
+    0.3 and 0.6 m, twice that at twice the value."""
+    from lightwave_scene_importer import build_blender
+    func = ('Turbulence', struct.pack('>iff', 1, 0.0, 0.5))
+
+    def bump(size, value):
+        return [nt.pbr(Color=(.4, .4, .4), **{'Bump Height': 1.0}), nt.setting_node(
+            'Bump Layer', 'X', layers=[nt.layer_blok(0x90, func=func, value=(value,),
+                                                     size=(size,) * 3)])]
+    links = [nt.SHADE, (nt.P, 'Bump', 'X', 'Bump')]
+    want = {'small': (0.15, 0.8, .122), 'middle': (0.3, 0.8, .122), 'large': (0.6, 0.8, .122),
+            'strong': (0.3, 1.6, .255)}
+    nt.write(str(tmp_path), [('plain', .7, [nt.pbr(Color=(.4, .4, .4))], [nt.SHADE])] + [
+        (n, 3, bump(size, value), links) for n, (size, value, _) in want.items()])
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    build_blender.import_lws(str(tmp_path / 'Scenes' / 'nodetest.lws'), content_dir=str(tmp_path))
+    px = render(tmp_path, 100)[:, :, 0]
+    plain = None
+    for name, cx, cy, w, m in json.loads((tmp_path / 'rects.json').read_text()):
+        panel = px[int(cy - .4 * m):int(cy + .4 * m), int(cx - .45 * w):int(cx + .45 * w)]
+        if name == 'plain':
+            plain = panel.mean()
+        else:
+            assert panel.std() / plain == pytest.approx(want[name][2], rel=0.3), name

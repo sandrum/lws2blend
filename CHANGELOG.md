@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+- Turbulence2D, Turbulent Noise, Turbulence and Honeycomb nodes, with their
+  colour and alpha outputs, backgrounds and blending modes. Surfaces masked
+  or coloured by them came out plain before.
+- Fresnel, Color Layer, Scalar Layer, Bump Layer, Scalar, Color, Add, Vec Add,
+  Vec Add 4 and Clamp nodes, and the Input node's ray distance and normals.
+- Pictures projected from a reference object.
+- NormalMap nodes with cubic projection.
+- Glass (Dielectric, and transparent Principled surfaces) is coloured by its
+  transmittance and depth.
+- Fix: scenes saved before LightWave 2018 were too dark on Principled and
+  other physical surfaces, and newer ones too bright on Standard and classic
+  surfaces, by a factor of pi. LightWave strengthens the lights of older
+  scenes, for every surface, and the importer now does the same.
+- Fix: area and linear lights were four times too bright.
+- Fix: classic texture layers were stacked upside down, and an alpha layer
+  masked the layer above it instead of the one below. Subtract and Multiply
+  blending now give LightWave's results.
+- Fix: Turbulence and Fractal Noise layers have LightWave's octaves, contrast
+  and range. The pattern is still Blender's own.
+- Fix: in sRGB scenes, 8-bit pictures used as data (metallic, normal maps)
+  are converted from sRGB, as LightWave does.
+- Fix: transparent Standard and classic surfaces no longer glow at full
+  strength.
+- Fix: a wire into an Image node's Blending input is no longer ignored.
+- Fix: an object with more than 8 UV maps stopped the import. The ones
+  Blender has no room for are left out and listed in the log.
+
 ## 0.6.3 — 2027-01-02
 - Multiply Material and Add Materials nodes. Surfaces using them lost their
   whole node material before. The Occlusion node that usually feeds them

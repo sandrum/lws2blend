@@ -114,6 +114,79 @@ def node(server, values=None, file=None, tiled=False, amplitude=1.0, flip=(0, 0,
     return server, name or f'{server} (1)', data
 
 
+# Settings of the other nodes, in file order: numbers as floats are node
+# parameters, ints are flags or choices, strings are names
+_BLACK, _GREY, _ONE = (0.0, 0.0, 0.0), (0.502, 0.502, 0.502), (1.0, 1.0, 1.0)
+SETTINGS = {
+    'Turbulence2D': dict(
+        TBGC=_BLACK, TFGC=_GREY, TOPC=1.0, TMOD=0, TINV=0, TBMP=1.0, TMAP=0, TAXS=2, TWTI=1,
+        THTI=1, TSML=0.5, TCNT=0.0, TFRQ=3.0, TSCL=_ONE, TPOS=_BLACK, TROT=_BLACK,
+        TFAL=_BLACK, TFOT=0, TWRL=0, TREF='', TUVI='', TUTI=0, TTIM=0),
+    'Turbulent Noise': dict(
+        TBGC=_BLACK, TFGC=_GREY, TOPC=1.0, TINC=0.5, TLAL=2.0, TOCT=6.0, TSCL=_ONE,
+        TPOS=_BLACK, TROT=_BLACK, TFAL=_BLACK, TFOT=0, TMOD=0, TWRL=0, TINV=0, TREF='',
+        TNOS=0, TBMP=1.0),
+    'Turbulence': dict(
+        TBGC=_BLACK, TFGC=_GREY, TOPC=1.0, TSML=0.5, TCON=0.0, TFRE=3.0, TSCL=_ONE,
+        TPOS=_BLACK, TROT=_BLACK, TFAL=_BLACK, TFOT=0, TMOD=0, TWRL=0, TINV=0, TREF='',
+        TBMP=1.0),
+    'Crumple': dict(
+        CBGC=_BLACK, CFGC=_GREY, COPC=1.0, CSML=0.75, CFRE=4.0, CSCL=_ONE, CPOS=_BLACK,
+        CROT=_BLACK, CFAL=_BLACK, CFOT=0, CMOD=0, CWRL=0, CINV=0, CREF='', CBMP=1.0),
+    'Honeycomb': dict(
+        HBGC=_BLACK, HFGC=_ONE, HOPC=1.0, HLIN=0.3, HFUZ=0.3, HAXS=2, HSCL=_ONE,
+        HPOS=_BLACK, HROT=_BLACK, HFAL=_BLACK, HFOT=0, HMOD=0, HWRL=0, HINV=0, HREF='',
+        HBMP=1.0),
+    'Fresnel': dict(FIOR=1.5), 'Scalar': dict(SCLR=1.0), 'Color': dict(COLR=_GREY),
+    'Clamp': dict(CLPL=0.0, CLPH=1.0), 'Vec Add': dict(VADA=_BLACK, VADB=_BLACK),
+    'Vec Add 4': {}, 'Add': {}}
+SETTINGS['Crackle'] = SETTINGS['Crumple']
+
+
+def setting_node(server, name=None, **changes):
+    """A node of SETTINGS. Changes drop the first letter of the chunk names
+    (SCL=..., OPC=...); a BLOK list (from layer_blok) makes a Layer node."""
+    if 'layers' in changes:
+        cid = {'Color Layer': 'CTEX', 'Scalar Layer': 'STEX', 'Bump Layer': 'BTEX'}[server]
+        return server, name or f'{server} (1)', form(
+            cid, form('IWAT', form('TBLK', *changes['layers'])))
+    data = b''
+    left = dict(changes)
+    for cid, v in SETTINGS[server].items():
+        v = left.pop(cid[1:], v)
+        data += (param(cid, *v) if isinstance(v, tuple) else param(cid, v)
+                 if isinstance(v, float) else chunk(cid, s0(v)) if isinstance(v, str)
+                 else chunk(cid, u4(v)))
+    assert not left, left
+    return server, name or f'{server} (1)', data
+
+
+def layer_blok(ordinal, func=None, color=None, value=(1.0, 1.0, 1.0), size=(1, 1, 1),
+               opacity=1.0, blend=0, negative=0):
+    """A texture layer: a procedural (func: name and packed settings), or a
+    constant colour (a weight map gradient without a map)."""
+    def inner(cid, data):
+        return form(cid, chunk('    ', data))
+
+    def short(v):
+        return struct.pack('>H', v)
+    head = form('PROC' if func else 'GRAD', chunk('    ', bytes((ordinal, 0))),
+                chunk('CHAN', b'txtr'), inner('OPAC', struct.pack('>HfH', blend, opacity, 0)),
+                chunk('ENAB', short(1)), chunk('NEGA', short(negative)))
+    if not func:
+        return form('BLOK', head, chunk('PNAM', s0('Weight Map')), chunk('INAM', s0('(none)')),
+                    chunk('GRST', struct.pack('>f', -1)), chunk('GREN', struct.pack('>f', 1)),
+                    chunk('GRPT', short(0)),
+                    chunk('FKEY', struct.pack('>5f', -1, *color, 1)), chunk('IKEY', short(0)))
+    zero = struct.pack('>fffH', 0, 0, 0, 0)
+    return form('BLOK', head, form(
+        'TMAP', inner('CNTR', zero), inner('SIZE', struct.pack('>fffH', *size, 0)),
+        inner('ROTA', zero), inner('FALL', b'\0\0' + zero), chunk('OREF', s0('(none)')),
+        chunk('CSYS', short(0))), chunk('AXIS', short(2)),
+        chunk('VALU', struct.pack(f'>{len(value)}f', *value)),
+        inner('FUNC', s0(func[0]) + func[1]))
+
+
 def surface(name, nodes, links):
     """SURF form. links: (to node, its input, from node, its output)."""
     graph = b''
@@ -212,6 +285,12 @@ def panels():
     ]
 
 
+# Nulls that pictures are projected from: position, rotation, scale
+REFERENCES = {'moved': (2.5, -2, 0.3, 0, 0, 0, 1, 1, 1),
+              'turned': (0, 0, 0, 0.3, 0, 0.4, 1, 1, 1),
+              'sized': (0, 0, 0, 0, 0, 0, 1.5, 1.2, 0.8)}
+
+
 def scene(width, height, cx, cy, distance, zoom):
     def motion(*v):
         return 'NumChannels 9\n' + '\n'.join(
@@ -220,6 +299,8 @@ def scene(width, height, cx, cy, distance, zoom):
     spaces = '\n'.join(f'ColorSpace{k} "Linear" "none"' for k in (
         'Viewer', 'SurfaceColor', 'LightColor', 'PaletteFiles', '8BitFiles',
         'FloatFiles', 'Alpha', 'Output', 'OutputAlpha'))
+    nulls = ''.join(f'AddNullObject {10000001 + i} {name}\nObjectMotion\n{motion(*v)}\n\n'
+                    for i, (name, v) in enumerate(REFERENCES.items()))
     return f"""LWSC
 5
 
@@ -234,7 +315,7 @@ ShowObject 6 7
 ObjectMotion
 {motion(0, 0, 0, 0, 0, 0, 1, 1, 1)}
 
-AddLight 20000000
+{nulls}AddLight 20000000
 LightName Distant
 LightMotion
 {motion(0, 0, -5, .7, .4, 0, 1, 1, 1)}
@@ -306,6 +387,115 @@ def layer_panels():
 
 TILT = (0.45, 0.3)        # depth gained per metre right and up
 SIZE, OFFSET = (1.3, 1.7, 0.9), (0.1, 0.2, 0.05)
+
+
+# Stacks of texture layers over (.1, .1, .1): (colour, opacity, blending)
+_RED, _GREEN, _GREY3 = (0.5, 0.1, 0.1), (0.1, 0.4, 0.1), (0.3, 0.3, 0.3)
+STACKS = {'1 under .5': [(_RED, 1, 0), (_GREEN, .5, 0)], '.5 under 1': [(_RED, .5, 0), (_GREEN, 1, 0)],
+          'alpha between': [(_RED, 1, 0), (_GREY3, 1, 5), (_GREEN, 1, 0)],
+          'alpha on top': [(_RED, 1, 0), (_GREEN, 1, 0), (_GREY3, 1, 5)],
+          'alpha at the bottom': [(_GREY3, 1, 5), (_GREEN, 1, 0)],
+          'alpha 50%': [(_RED, 1, 0), ((.6, .6, .6), .5, 5), (_GREEN, 1, 0)],
+          **{f'{name} {op}': [((.5, .3, .2), 1, 0), ((.2, .4, .1), op, mode)]
+             for name, mode in (('subtract', 1), ('difference', 2), ('multiply', 3), ('add', 7))
+             for op in (1, .5)}}
+
+
+def stack_panels():
+    """The layer stacks in Color Layer nodes."""
+    return [('plain', .7, [pbr(Color=(.4, .4, .4))], [SHADE])] + [
+        (name, .7, [pbr(), setting_node('Color Layer', 'X', layers=[
+            layer_blok(0x80 + 16 * i, color=c, opacity=op, blend=b)
+            for i, (c, op, b) in enumerate(stack)])], [SHADE, (P, 'Color', 'X', 'Color')])
+        for name, stack in STACKS.items()]
+
+
+def classic_stack_panels():
+    """The same stacks on LWO2 surfaces."""
+    def vec(v):
+        return struct.pack('>fffH', *v, 0)
+
+    def make(stack):
+        def surf(name, x, y):
+            data = (sub('COLR', vec((.1, .1, .1) if stack else (.4, .4, .4)))
+                    + sub('DIFF', struct.pack('>fH', .3183, 0)))
+            for i, (c, op, b) in enumerate(stack):
+                head = sub('GRAD', bytes((0x80 + 16 * i, 0)) + sub('CHAN', b'COLR')
+                           + sub('OPAC', struct.pack('>HfH', b, op, 0)) + sub('ENAB', b'\0\1')
+                           + sub('NEGA', b'\0\0'))
+                data += sub('BLOK', head + sub('PNAM', s0('Weight Map')) + sub('INAM', s0('(none)'))
+                            + sub('GRST', struct.pack('>f', -1)) + sub('GREN', struct.pack('>f', 1))
+                            + sub('GRPT', b'\0\0') + sub('FKEY', struct.pack('>5f', -1, *c, 1))
+                            + sub('IKEY', b'\0\0'))
+            return chunk('SURF', s0(name) + s0('') + data)
+        return surf
+    return [('plain', .7, make([]), None)] + [(n, .7, make(s), None) for n, s in STACKS.items()]
+
+
+def value_panels():
+    """Small maths nodes, layer nodes and Fresnel."""
+    def x(server, **kw):
+        return setting_node(server, 'X', **kw)
+
+    def sc(v, name='a'):
+        return setting_node('Scalar', name, CLR=v)
+
+    def co(v, name='a'):
+        return setting_node('Color', name, OLR=v)
+
+    def wired(out, *links):
+        return [SHADE, (P, 'Color', 'X', out)] + [('X', *l) for l in links]
+    half = layer_blok(0x80, color=(.5, .3, .1), opacity=.5)
+    out = [('plain', .7, [pbr(Color=(.4, .4, .4))], [SHADE])] + [(n, .7, *d) for n, d in {
+        'scalar': ([pbr(), x('Scalar', CLR=.3)], wired('Scalar')),
+        'color': ([pbr(), x('Color', OLR=(.5, .3, .1))], wired('Color')),
+        'add': ([pbr(), x('Add'), sc(.3), sc(.2, 'b')],
+                wired('Result', ('A', 'a', 'Scalar'), ('B', 'b', 'Scalar'))),
+        'vec add': ([pbr(), x('Vec Add', ADB=(.1, .1, .1)), co((.3, .2, .1))],
+                    wired('Result', ('A', 'a', 'Color'))),
+        'vec add 4': ([pbr(), x('Vec Add 4'), co((.3, .2, .1)), co((.1, .2, .1), 'b')],
+                      wired('Result', ('Vec 1', 'a', 'Color'), ('Vec 3', 'b', 'Color'))),
+        'clamp high': ([pbr(), x('Clamp', LPL=.2, LPH=.5), sc(.9)], wired('Out', ('In', 'a', 'Scalar'))),
+        'clamp low': ([pbr(), x('Clamp', LPL=.2, LPH=.5), sc(.1)], wired('Out', ('In', 'a', 'Scalar'))),
+        'layer over a color': ([pbr(), x('Color Layer', layers=[half]), co((.2, .4, .6))],
+                               wired('Color', ('Color', 'a', 'Color'))),
+        'scalar layer': ([pbr(), x('Scalar Layer', layers=[half])], wired('Scalar')),
+        'wired blending': ([pbr(), node('Image', file='Images/grey40.png', blend=3),
+                            node('Image', file='Images/grey20.png', name='B'), sc(.6)],
+                           [SHADE, (P, 'Color', I, 'Color'), (I, 'Bg Color', 'B', 'Color'),
+                            (I, 'Blending', 'a', 'Scalar')])}.items()]
+    for slope in ((0, 0), (-1, 0), (-2, 0)):
+        def tilted(name, *d):
+            return (f'{name} {-slope[0]}', .7, *d, slope)
+        out.append(tilted('white', [pbr(Color=(.5, .5, .5))], [SHADE]))
+        for ior in (1.5, 2.0):
+            out.append(tilted(f'fresnel {ior}', [pbr(), x('Fresnel', IOR=ior)], wired('Result')))
+        out.append(tilted('fresnel wired', [pbr(), x('Fresnel'), sc(2.0)],
+                          wired('Inverse', ('Refraction Index', 'a', 'Scalar'))))
+    out.append(('fresnel dU', .7, [pbr(), x('Fresnel'), ('Input', 'Input', b'')],
+                wired('Result', ('Normal', 'Input', 'Normal dU')), (-2, 0)))
+    return out
+
+
+def placed_panels():
+    """Honeycomb, and pictures projected from a reference object."""
+    def comb(**kw):
+        return lambda name, cx, cy: surface(
+            name, [pbr(), setting_node('Honeycomb', 'X', POS=(cx, cy, 0.), FGC=(.6, .6, .6), **kw)],
+            [SHADE, (P, 'Color', 'X', 'Color')])
+    out = [('white', 1, [pbr(Color=(.5, .5, .5))], [SHADE]),
+           ('honeycomb', 2, comb(), None), ('honeycomb thin', 2, comb(LIN=.1), None)]
+
+    def picture(ref):
+        def make(name, cx, cy):
+            srv, n, d = node('Image', file='Images/rg.png', projection=0, axis=2,
+                             position=(3.5, -1, .05), scale=(12, 14, 3))
+            old = chunk('IREF', s0(''))
+            assert old in d
+            return surface(name, [pbr(), (srv, n, d.replace(old, chunk('IREF', s0(ref))))],
+                           [SHADE, (P, 'Color', n, 'Color')])
+        return make
+    return out + [(f'reference {r}', 1.2, picture(r), None, (-.4, .2)) for r in (*REFERENCES, 'gone')]
 
 
 def projection_panels(form='LWO3'):
@@ -465,6 +655,8 @@ def write(root, rows=None, form='LWO3'):
 
 
 SETS = {'nodes': (panels, 'LWO3'), 'layers': (layer_panels, 'LWO3'),
+        'stacks': (stack_panels, 'LWO3'), 'stacks-lwo2': (classic_stack_panels, 'LWO2'),
+        'values': (value_panels, 'LWO3'), 'placed': (placed_panels, 'LWO3'),
         'projections': (projection_panels, 'LWO3'),
         'projections-lwo2': (lambda: projection_panels('LWO2'), 'LWO2'),
         'projections-lwob': (lambda: projection_panels('LWOB'), 'LWOB')}

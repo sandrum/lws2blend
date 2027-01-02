@@ -8,18 +8,18 @@ The same stack appears in two places:
   classic surfaces this way when it upgrades a scene.
 
 Layers are evaluated bottom to top (LightWave sorts them by their ordinal
-string; the lowest ordinal is the top of the list). Supported layers:
+string; the highest ordinal is on top). Supported layers:
 
 * Image maps with UV, planar, cylindrical, spherical or cubic projection,
   using LightWave's texture centre / size / rotation in object coordinates.
   materials.py uses the same projections for Image and NormalMap nodes.
-* Turbulence / Fractal Noise (and other noise-like procedurals) as Blender
-  noise, with the layer's texture value (colour or level).
+* Turbulence and Fractal Noise as Blender noise with LightWave's octaves,
+  contrast and range, and Honeycomb; other noise-like procedurals as noise.
 * Gradients driven by a weight map, slope or incidence angle (the weight
   map ones are how artists paint where grime may go), through a colour
   ramp over the gradient's range. Other gradient inputs are skipped.
 * Blending: normal, additive, subtractive, multiply, difference, and alpha
-  (a layer that masks the one above it).
+  (a layer that masks the one below it).
 
 Texture coordinates come from the mesh attribute ``lw_position``: each
 point's original LightWave object-space position (Blender axis order), so
@@ -134,6 +134,9 @@ def _apply_tmap(layer, cid, v):
         layer['size'] = tuple(s if abs(s) > 1e-9 else 1.0 for s in _floats(v, 3))
     elif cid == 'ROTA':
         layer['rotation'] = _floats(v, 3)
+    elif cid == 'OREF':
+        name = _s0(v + b'\0')
+        layer['other_reference'] = name not in ('', '(none)')
 
 
 # ------------------------------------------------------------------ LWO2
@@ -265,7 +268,9 @@ class LayerStack:
     def mix(self, a, bval, fac, blend='MIX', rgb=True):
         m = self.node('ShaderNodeMix', -250)
         m.data_type = 'RGBA' if rgb else 'FLOAT'
-        m.blend_type = blend
+        if rgb:
+            m.blend_type = blend
+        m.clamp_factor = False              # opacity may pass 100%
         kind = 'Color' if rgb else 'Float'
         self._set(_sock(m.inputs, 'Factor_Float'), fac)
         self._set(_sock(m.inputs, 'A_' + kind), a, rgb)
@@ -323,6 +328,17 @@ class LayerStack:
     def cubic_coords(self, layer, ts, tex):
         """Cubic projection: each side takes the planar projection along the
         axis it faces most. (Blender's box mapping turns or mirrors some.)"""
+        side, top = self.cubic_sides(layer)
+        p = self.node('ShaderNodeSeparateXYZ', -850)
+        self.link(ts, p.inputs[0])
+        lx, ly, lz = p.outputs['X'], p.outputs['Z'], p.outputs['Y']
+        comb = self.node('ShaderNodeCombineXYZ', -700)
+        self.link(self.math('ADD', self.mix(lx, lz, side, rgb=False), 0.5), comb.inputs['X'])
+        self.link(self.math('ADD', self.mix(ly, lz, top, rgb=False), 0.5), comb.inputs['Y'])
+        self.link(comb.outputs[0], tex.inputs['Vector'])
+
+    def cubic_sides(self, layer):
+        """Masks of the surfaces that face sideways (x) and up or down (y)."""
         geo = self.node('ShaderNodeNewGeometry', -1500)
         tr = self.node('ShaderNodeVectorTransform', -1350)
         tr.vector_type, tr.convert_from, tr.convert_to = 'NORMAL', 'WORLD', 'OBJECT'
@@ -330,17 +346,20 @@ class LayerStack:
         size = self.node('ShaderNodeVectorMath', -1000)
         size.operation = 'ABSOLUTE'
         self.link(self.turned(layer, tr.outputs[0]), size.inputs[0])
-        n, p = self.node('ShaderNodeSeparateXYZ', -950), self.node('ShaderNodeSeparateXYZ', -850)
+        n = self.node('ShaderNodeSeparateXYZ', -950)
         self.link(size.outputs[0], n.inputs[0])
-        self.link(ts, p.inputs[0])
         nx, ny, nz = n.outputs['X'], n.outputs['Z'], n.outputs['Y']      # LightWave axes
-        lx, ly, lz = p.outputs['X'], p.outputs['Z'], p.outputs['Y']
-        side = self.math('GREATER_THAN', nx, self.math('MAXIMUM', ny, nz))
-        top = self.math('GREATER_THAN', ny, self.math('MAXIMUM', nx, nz))
-        comb = self.node('ShaderNodeCombineXYZ', -700)
-        self.link(self.math('ADD', self.mix(lx, lz, side, rgb=False), 0.5), comb.inputs['X'])
-        self.link(self.math('ADD', self.mix(ly, lz, top, rgb=False), 0.5), comb.inputs['Y'])
-        self.link(comb.outputs[0], tex.inputs['Vector'])
+        return (self.math('GREATER_THAN', nx, self.math('MAXIMUM', ny, nz)),
+                self.math('GREATER_THAN', ny, self.math('MAXIMUM', nx, nz)))
+
+    def each_mix(self, a, b, where):
+        """Vector a, or b where the mask is 1."""
+        m = self.node('ShaderNodeMix', -250)
+        m.data_type = 'VECTOR'
+        self._set(_sock(m.inputs, 'Factor_Float'), where)
+        for key, v in (('A_Vector', a), ('B_Vector', b)):
+            self._set(_sock(m.inputs, key), v)
+        return _sock(m.outputs, 'Result_Vector')
 
     def texture_space(self, layer):
         """Position in the layer's texture space: centred, unrotated and
@@ -348,10 +367,14 @@ class LayerStack:
         cx, cy, cz = layer['center']
         sx, sy, sz = layer['size']
         v = self.position()
+        ref = layer.get('reference')
         sub = self.node('ShaderNodeVectorMath', -1300)
         sub.operation = 'SUBTRACT'
         self.link(v, sub.inputs[0])
         sub.inputs[1].default_value = (cx, cz, cy)
+        if ref:
+            sub.label = 'LW reference object'
+            sub['lw_reference'] = ref
         v = self.turned(layer, sub.outputs[0])
         if layer['projection'] == SPHERICAL:     # size makes no difference to it
             return v
@@ -359,7 +382,20 @@ class LayerStack:
         div.operation = 'DIVIDE'
         self.link(v, div.inputs[0])
         div.inputs[1].default_value = (sx, sz, sy)
-        return div.outputs[0]
+        v = div.outputs[0]
+        if ref:
+            turn = self.node('ShaderNodeMapping', -950)
+            turn.label = 'LW reference object'
+            turn['lw_reference'] = ref
+            self.link(v, turn.inputs['Vector'])
+            grow = self.node('ShaderNodeVectorMath', -950)
+            grow.operation = 'MULTIPLY'
+            grow.label = 'LW reference object'
+            grow['lw_reference'] = ref
+            grow.inputs[1].default_value = (1.0, 1.0, 1.0)
+            self.link(turn.outputs[0], grow.inputs[0])
+            v = grow.outputs[0]
+        return v
 
     def image_coords(self, layer, tex):
         proj = layer['projection']
@@ -371,19 +407,10 @@ class LayerStack:
             return
         ts = self.texture_space(layer)
         if proj == PLANAR:
-            sep = self.node('ShaderNodeSeparateXYZ', -850)
-            self.link(ts, sep.inputs[0])
-            lx, ly, lz = sep.outputs['X'], sep.outputs['Z'], sep.outputs['Y']
-            axis = layer['axis']
-            s = lz if axis == 0 else lx
-            t = ly
+            s, t = self.flat_coords(layer, ts)
             comb = self.node('ShaderNodeCombineXYZ', -700)
-            add_s = self.math('ADD', s, 0.5)
-            if axis == 1:                        # the picture's top is at +z
-                t = lz
-            add_t = self.math('ADD', t, 0.5)
-            self.link(add_s, comb.inputs['X'])
-            self.link(add_t, comb.inputs['Y'])
+            self.link(self.math('ADD', s, 0.5), comb.inputs['X'])
+            self.link(self.math('ADD', t, 0.5), comb.inputs['Y'])
             self.link(comb.outputs[0], tex.inputs['Vector'])
             return
         if proj in (SPHERICAL, CYLINDRICAL):
@@ -392,6 +419,14 @@ class LayerStack:
         if proj != CUBIC:
             self.b.unsupported.add('front image projection (shown as cubic)')
         self.cubic_coords(layer, ts, tex)
+
+    def flat_coords(self, layer, ts):
+        """Right and up of a planar projection, 0 at its centre."""
+        sep = self.node('ShaderNodeSeparateXYZ', -850)
+        self.link(ts, sep.inputs[0])
+        lx, ly, lz = sep.outputs['X'], sep.outputs['Z'], sep.outputs['Y']
+        # along y the picture's top is at +z
+        return {0: (lz, ly), 1: (lx, lz)}.get(layer['axis'], (lx, ly))
 
     def wrapped_coords(self, layer, ts, tex, proj):
         """Spherical and cylindrical projections, as in the LightWave SDK:
@@ -472,7 +507,7 @@ class LayerStack:
             if res is None:
                 return None
             col, a = res
-            val = col if want_rgb else self._bw(col)
+            val = col if want_rgb else self._red(col)
             if layer['negative']:
                 if want_rgb:
                     inv = self.node('ShaderNodeInvert', -400)
@@ -537,29 +572,96 @@ class LayerStack:
             self.link(fac, ramp.inputs['Fac'])
         return ramp.outputs['Color'], ramp.outputs['Alpha']
 
+    # -- procedurals
+    def signed_noise(self, v, size, octaves, small, x=-550):
+        """Octaves of noise around 0, each twice as fine and `small` times as
+        strong as the one before, divided by the sum of those strengths.
+        `octaves` may have a fraction, for a weaker last one."""
+        n = self.node('ShaderNodeTexNoise', x)
+        n.noise_dimensions = '3D'
+        detail = max(0.0, min(15.0, octaves - 1.0))
+        scale, rough, lac = 1.0 / size, max(0.0, small), 2.0
+        if rough > 1.0:                     # finer is stronger: start there
+            detail = float(math.ceil(detail))
+            scale, rough, lac = scale * 2.0 ** detail, 1.0 / rough, 0.5
+        for key, val in (('Scale', scale), ('Detail', detail), ('Roughness', rough),
+                         ('Lacunarity', lac)):
+            n.inputs[key].default_value = val
+        self.link(v, n.inputs['Vector'])
+        return self.math('SUBTRACT', self.math('MULTIPLY', n.outputs[0], 2.0), 1.0)
+
+    def clamped(self, v):
+        c = self.node('ShaderNodeClamp', -250)
+        self.link(v, c.inputs['Value'])
+        return c.outputs[0]
+
+    def turbulence(self, v, frequencies, contrast, small, flat=False):
+        """LightWave's Turbulence, 0 to 1 around 0.5 (measured octave by
+        octave against LightWave 2019). flat: Turbulence2D's."""
+        n = self.signed_noise(v, *((1.0, frequencies + 1.0) if flat
+                                   else (1.18, frequencies + 1.0)), small)
+        gain = (0.72 if flat else 1.0) / max(1e-3, 1.0 - min(1.0, contrast))
+        return self.clamped(self.math('ADD', self.math('MULTIPLY', n, gain), 0.5))
+
+    def fractal_noise(self, v, octaves, contrast, small):
+        """LightWave's Fractal Noise: 0.5 plus contrast times the sum of its
+        octaves (not averaged, unlike Turbulence)."""
+        octaves = int(max(0, min(16, octaves)))
+        total = sum(small ** i for i in range(octaves))
+        if not total or not contrast:
+            return 0.5
+        n = self.signed_noise(v, 1.6, octaves, small)
+        return self.clamped(self.math('ADD', self.math('MULTIPLY', n, 0.6 * contrast * total), 0.5))
+
+    def honeycomb(self, s, t, line, fuzz):
+        """LightWave's Honeycomb: 1 on the lines, 0 inside the cells. Cells
+        are 1 high (row to row) and 2 / sqrt(3) wide; the soft edge of the
+        upright lines is twice as wide as that of the slanted ones."""
+        m = self.math
+        row = m('FLOOR', m('ADD', t, 0.5), 0.0)
+        y = m('ABSOLUTE', m('SUBTRACT', t, row), 0.0)
+        odd = m('MULTIPLY', m('FLOORED_MODULO', row, 2.0), 0.5)
+        col = m('ADD', m('ADD', m('MULTIPLY', s, math.sqrt(3) / 2), odd), 0.5)
+        u = m('MULTIPLY', m('ABSOLUTE', m('SUBTRACT', m('FRACT', col, 0.0), 0.5), 0.0), 2.0)
+        upright = m('SUBTRACT', 1.0, u)
+        slanted = m('ABSOLUTE', m('SUBTRACT', m('SUBTRACT', 1.0, m('MULTIPLY', u, 0.5)),
+                                  m('MULTIPLY', y, 1.5)), 0.0)
+
+        def edge(dist, soft):
+            r = self.node('ShaderNodeMapRange', -400)
+            r.interpolation_type = 'SMOOTHSTEP'
+            self.link(dist, r.inputs['Value'])
+            r.inputs['From Min'].default_value = line / 2
+            r.inputs['From Max'].default_value = line / 2 + max(soft, 1e-4)
+            r.inputs['To Min'].default_value, r.inputs['To Max'].default_value = 1.0, 0.0
+            return r.outputs['Result']
+        return self.mix(edge(upright, 2 * fuzz), edge(slanted, fuzz),
+                        m('GREATER_THAN', y, 1.0 / 3.0), rgb=False)
+
     def noise(self, layer):
+        """Value of a procedural layer, 0 to 1, or None."""
         name = (layer['func'] or '').lower()
-        if not any(k in name for k in ('turbulence', 'fractal', 'noise', 'grit',
-                                       'dented', 'crumple', 'puffy', 'smoky')):
+        data = layer['func_data']
+        layer = {**layer, 'projection': PLANAR}         # procedurals have none
+        v = lambda: self.texture_space(layer)
+        try:
+            if name in ('turbulence', 'fractal noise'):
+                octaves, contrast, small = struct.unpack('>iff', data[:12])
+                make = self.turbulence if name == 'turbulence' else self.fractal_noise
+                out = make(v(), octaves, contrast, small)
+            elif name == 'honeycomb':
+                line, fuzz = struct.unpack('>ff', data[:8])
+                out = self.honeycomb(*self.flat_coords(layer, v()), line, fuzz)
+            elif any(k in name for k in ('turb', 'fbm', 'fractal', 'noise', 'grit', 'dented',
+                                         'crumple', 'puffy', 'smoky')):
+                self.b.unsupported.add(f"procedural texture {layer['func']!r} (as noise)")
+                out = self.turbulence(v(), 3.0, 0.0, 0.5)
+            else:
+                self.b.unsupported.add(f"procedural texture {layer['func']!r}")
+                return None
+        except struct.error:
             self.b.unsupported.add(f"procedural texture {layer['func']!r}")
             return None
-        if name not in ('turbulence', 'fractal noise'):
-            self.b.unsupported.add(f"procedural texture {layer['func']!r} (as noise)")
-        n = self.node('ShaderNodeTexNoise', -550)
-        n.noise_dimensions = '3D'
-        n.inputs['Scale'].default_value = 1.0
-        try:
-            octaves = struct.unpack('>i', layer['func_data'][:4])[0]
-        except struct.error:
-            octaves = 3
-        n.inputs['Detail'].default_value = float(max(0, min(15, octaves - 1)))
-        self.link(self.texture_space(layer), n.inputs['Vector'])
-        out = n.outputs['Fac']
-        if 'turbulence' in name:
-            # turbulence is the absolute value of zero-centred noise
-            centred = self.math('SUBTRACT', out, 0.5)
-            out = self.math('ABSOLUTE', centred, 0.0)
-            out = self.math('MULTIPLY', out, 2.0)
         if layer['negative']:
             out = self.math('SUBTRACT', 1.0, out)
         return out
@@ -567,27 +669,28 @@ class LayerStack:
     # -- the stack ---------------------------------------------------------
     def channel(self, name, base, layers):
         """Apply the layers of one channel over its base value; returns the
-        resulting socket or the untouched constant."""
+        resulting socket or the untouched constant.
+
+        Measured in LightWave 2019: the highest ordinal is on top (of equal
+        ones, the first in the file), and an alpha layer masks only the
+        layer directly below it."""
         rgb = name == 'Color'
         cur = base
-        mask = None
         layers = [l for l in layers if l['enabled']]
-        layers.sort(key=lambda l: l['ordinal'], reverse=True)     # bottom first
-        for layer in layers:
+        layers = sorted(reversed(layers), key=lambda l: l['ordinal'])     # bottom first
+        for layer, above in zip(layers, [*layers[1:], None]):
+            if layer['blend'] == 5:
+                continue                                 # applied with the one below
+            if layer.get('other_reference'):
+                self.b.unsupported.add('reference object of a texture layer')
             res = self.layer_value(layer, rgb)
             if res is None:
                 continue
             val, alpha = res
-            if layer['blend'] == 5:                  # alpha: masks the layer above
-                if layer['type'] == 'PROC' and name != 'Bump':
-                    mask = alpha                     # noise * opacity
-                else:
-                    v = self._bw(val) if rgb else val
-                    mask = self.math('MULTIPLY', v, layer['opacity'])
-                continue
-            if mask is not None:
-                alpha = self.math('MULTIPLY', alpha, mask)
-                mask = None
+            if above and above['blend'] == 5:
+                mask = self.mask(above)
+                if mask is not None:
+                    alpha = self.math('MULTIPLY', alpha, mask)
             blend = layer['blend']
             if name == 'Bump':
                 h = self.math('MULTIPLY', val, alpha)
@@ -595,19 +698,67 @@ class LayerStack:
                 continue
             if blend == 7:
                 cur = self.mix(cur, val, alpha, 'ADD', rgb)
-            elif blend == 1:
-                cur = self.mix(cur, val, alpha, 'SUBTRACT', rgb)
+            elif blend == 1:                            # fades what is below, too
+                cur = self.mix(cur, self.each('MULTIPLY', val, -1.0, rgb), alpha, 'MIX', rgb)
             elif blend == 2:
-                cur = self.mix(cur, val, alpha, 'DIFFERENCE', rgb)
-            elif blend == 3:
-                cur = self.mix(cur, val, alpha, 'MULTIPLY', rgb)
+                if rgb:
+                    cur = self.mix(cur, val, alpha, 'DIFFERENCE', True)
+                else:
+                    apart = self.math('ABSOLUTE', self.math('SUBTRACT', cur, val), 0.0)
+                    cur = self.mix(cur, apart, alpha, 'MIX', False)
+            elif blend == 3:                            # the square root of the product
+                both = self.each('MULTIPLY', cur, val, rgb)
+                if rgb:
+                    root = self.node('ShaderNodeGamma', -250)
+                    root.inputs['Gamma'].default_value = 0.5
+                    self.link(both, root.inputs['Color'])
+                    both = root.outputs[0]
+                else:
+                    both = self.math('SQRT', both, 0.0)
+                cur = self.mix(cur, both, alpha, 'MIX', rgb)
             elif blend == 4:
+                self.b.unsupported.add('Divide blending of texture layers')
                 cur = self.mix(cur, val, alpha, 'DIVIDE', rgb)
             elif blend == 6:
                 self.b.unsupported.add('displacement texture layers')
+                continue
             else:
                 cur = self.mix(cur, val, alpha, 'MIX', rgb)
+            if blend == 1 or (layer['opacity'] > 1.0 and blend != 7):
+                cur = self.each('MAXIMUM', cur, 0.0, rgb)
         return cur
+
+    def mask(self, layer):
+        """What an alpha layer leaves of the layer below it, 0 to 1."""
+        if layer['type'] == 'PROC':                     # its own value plays no part
+            val, alpha = self.noise(layer), layer['opacity']
+            if val is None:
+                return None
+        else:
+            res = self.layer_value(layer, False)
+            if res is None:
+                return None
+            val, alpha = res
+        less = self.math('MULTIPLY', alpha, self.math('SUBTRACT', val, 1.0))
+        return self.clamped(self.math('ADD', less, 1.0))
+
+    def each(self, op, a, b, rgb=True):
+        """Math on a value, or on every channel of a colour."""
+        if not rgb:
+            return self.math(op, a, b)
+        n = self.node('ShaderNodeVectorMath', -250)
+        n.operation = op
+        for sock, v in zip(n.inputs, (a, b)):
+            if _is_sock(v):
+                self.link(v, sock)
+            else:
+                sock.default_value = v[:3] if isinstance(v, (tuple, list)) else (v,) * 3
+        return n.outputs[0]
+
+    def _red(self, val):
+        sep = self.node('ShaderNodeSeparateColor', -400)        # greys, as a rule
+        self.link(val, sep.inputs[0])
+        return sep.outputs[0]
 
     def _bw(self, val):
         bw = self.node('ShaderNodeRGBToBW', -400)

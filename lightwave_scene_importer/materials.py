@@ -182,7 +182,6 @@ class LWNode:
         img['invert'] = bool(_u4(_find(t, 'INCR') or b'\0\0\0\0'))
         img['invert_alpha'] = bool(_u4(_find(t, 'IINV') or b'\0\0\0\0'))
         img['blend'] = _u4(_find(t, 'IMOD') or b'\0\0\0\0')
-        img['falloff'] = bool(_u4(_find(t, 'IFOT') or b'\0\0\0\0'))
         img['reference'] = _s(_find(t, 'IREF') or b'')
         img['opacity'] = _vprm(t, 'IOPC', 1.0)
         img['background'] = _vprm(t, 'IBGC', (0.0, 0.0, 0.0))
@@ -395,6 +394,7 @@ def read_surfaces(lwo_path):
 BUMP_GAMMA = 2.3
 BUMP_SLOPE = 0.044
 BUMP_FLATTEN = 0.21
+BUMP_LAYER = 5.4                 # the same for a Bump Layer's procedurals, per texture size
 OCCLUSION_OPEN = 1.128
 
 # The Image node's Mapping numbers, as layers.py's (the classic layers' order
@@ -404,6 +404,14 @@ _PROJECTIONS = {0: layers.PLANAR, 1: layers.SPHERICAL, 2: layers.CYLINDRICAL,
 _BLENDS = {0: 'MIX', 1: 'ADD', 2: 'SUBTRACT', 3: 'MULTIPLY', 4: 'SCREEN', 5: 'DARKEN',
            6: 'LIGHTEN', 7: 'DIFFERENCE'}
 _TILINGS = {0: 'CLIP', 1: 'REPEAT', 2: 'MIRROR', 3: 'EXTEND'}
+
+# Procedural texture nodes: the first letter of their chunk names
+_TEXTURES = {'Turbulence2D': 'T', 'Turbulent Noise': 'T', 'Turbulence': 'T', 'Honeycomb': 'H',
+             'Crumple': 'C', 'Crackle': 'C'}
+# Outputs of the Input node -> (Blender node, its output)
+_INPUTS = {'Ray Distance': ('ShaderNodeCameraData', 'View Distance'),
+           'Smooth Normal': ('ShaderNodeNewGeometry', 'Normal'),
+           'Normal dU': ('ShaderNodeVectorMath', 'Vector')}
 
 # LightWave Principled BSDF input -> (Blender input, converter)
 _PRINCIPLED = {
@@ -430,13 +438,13 @@ _PRINCIPLED = {
 
 class MaterialBuilder:
     def __init__(self, resolver, linear_8bit=True, log=print, ambient=None,
-                 classic_diffuse=True, radiosity=True):
+                 classic_diffuse=True, radiosity=True, srgb_data=False):
         self.resolver = resolver
-        # LightWave's Standard material and classic surfaces shade diffuse as
-        # colour x diffuse x light, without the 1/pi of a physical diffuse
-        # (measured: exactly pi brighter, any light type or angle)
+        # LightWave's own highlight on Standard and classic surfaces
         self.classic_diffuse = classic_diffuse
         self.linear_8bit = linear_8bit
+        # LightWave converts every 8-bit picture of an sRGB scene, data too
+        self.srgb_data = srgb_data
         # LightWave ambient light (colour * intensity): a flat, unshadowed
         # term added to every diffuse surface.
         self.ambient = ambient if ambient and max(ambient) > 0 else None
@@ -463,7 +471,7 @@ class MaterialBuilder:
             img.name = os.path.basename(full)
             img['lw_path'] = path
             try:
-                if data or self.linear_8bit:
+                if self.linear_8bit or (data and not self.srgb_data):
                     img.colorspace_settings.name = 'Non-Color'
             except TypeError:
                 pass
@@ -507,12 +515,14 @@ class MaterialBuilder:
         mat.use_backface_culling = False
         self.uses_position = False
         self.weight_maps = set()
+        self.absorption = None
         if not (surf.nodes and self._build_nodes(nt, out, surf, obj_dir)):
             self._build_legacy(nt, out, surf, obj_dir)
         if self.ambient:
             self._add_ambient(nt, out)
+        self._see_through(nt)
         if self.classic_diffuse:
-            self._scale_classic_diffuse(nt)
+            self._classic_highlights(nt)
         if not self.radiosity:
             self._keep_glow_to_itself(mat)
         if self.uses_position:
@@ -550,44 +560,41 @@ class MaterialBuilder:
             nt.links.new(keep.outputs[0], mul.inputs[1])
             nt.links.new(mul.outputs[0], strength)
 
-    def _scale_classic_diffuse(self, nt):
-        """LightWave's Standard/classic shading, measured against LightWave
-        2018+ renders (dev/make_std_test.py):
-
-        * diffuse is colour x diffuse x light, pi times a physical diffuse,
-          for what the camera (or a reflection) sees, while light bounced
-          between surfaces by radiosity stays physical;
-        * the specular highlight is a Phong-like lobe much tighter and
-          stronger than Principled's, also left out of diffuse bounces.
-        """
+    @staticmethod
+    def _see_through(nt):
+        """What transparency does to the rest of a surface in LightWave:
+        Standard and classic surfaces glow less, and the colour of a
+        Principled one doesn't tint what is seen through it."""
         for n in list(nt.nodes):
-            if n.bl_idname != 'ShaderNodeBsdfPrincipled' or not n.get('lw_classic_diffuse'):
+            if n.bl_idname != 'ShaderNodeBsdfPrincipled':
                 continue
-            x, y = n.location
-            lp = nt.nodes.new('ShaderNodeLightPath')
-            lp.location = (x - 700, y + 450)
-            # pi on camera/glossy rays, 1 on diffuse bounces
-            k = nt.nodes.new('ShaderNodeMath')
-            k.operation = 'MULTIPLY_ADD'
-            k.location = (x - 500, y + 450)
-            nt.links.new(lp.outputs['Is Diffuse Ray'], k.inputs[0])
-            k.inputs[1].default_value = 1.0 - math.pi
-            k.inputs[2].default_value = math.pi
-            base = n.inputs['Base Color']
-            mul = nt.nodes.new('ShaderNodeMix')
-            mul.data_type = 'RGBA'
-            mul.blend_type = 'MULTIPLY'
-            mul.label = 'LW diffuse (x pi)'
-            mul.location = (x - 250, y + 300)
-            socks = {s.identifier: s for s in mul.inputs}
-            socks['Factor_Float'].default_value = 1.0
-            if base.links:
-                nt.links.new(base.links[0].from_socket, socks['A_Color'])
-            else:
-                socks['A_Color'].default_value = tuple(base.default_value)
-            nt.links.new(k.outputs[0], socks['B_Color'])
-            nt.links.new(next(o for o in mul.outputs if o.identifier == 'Result_Color'), base)
-            self._classic_specular(nt, n, lp)
+            clear = n.inputs['Transmission Weight']
+            if not clear.links and clear.default_value <= 0.0:
+                continue
+            if n.get('lw_classic_diffuse'):
+                glow = n.inputs['Emission Strength']
+                if glow.links or glow.default_value:
+                    _fade(nt, clear, glow)
+            elif n.get('lw_clear_color') and (clear.links or clear.default_value >= 1.0):
+                mix = nt.nodes.new('ShaderNodeMix')
+                mix.data_type = 'RGBA'
+                mix.location = (n.location[0] - 200, n.location[1] + 150)
+                color = n.inputs['Base Color']
+                a, b = (next(i for i in mix.inputs if i.identifier == k + '_Color') for k in 'AB')
+                _copy_input(nt, clear, mix.inputs['Factor'])
+                _copy_input(nt, color, a)
+                b.default_value = (1.0, 1.0, 1.0, 1.0)
+                nt.links.new(next(o for o in mix.outputs if o.identifier == 'Result_Color'), color)
+
+    def _classic_highlights(self, nt):
+        """LightWave's Standard/classic highlight, measured against LightWave
+        2018+ renders (dev/make_std_test.py): a Phong-like lobe much tighter
+        and stronger than Principled's, left out of diffuse bounces."""
+        for n in list(nt.nodes):
+            if n.bl_idname == 'ShaderNodeBsdfPrincipled' and n.get('lw_classic_diffuse'):
+                lp = nt.nodes.new('ShaderNodeLightPath')
+                lp.location = (n.location[0] - 700, n.location[1] - 850)
+                self._classic_specular(nt, n, lp)
 
     def _classic_specular(self, nt, n, lp):
         """Replace Principled's specular with LightWave's highlight."""
@@ -676,6 +683,9 @@ class MaterialBuilder:
         else:
             c = base.default_value
             emit.inputs['Color'].default_value = (c[0] * amb[0], c[1] * amb[1], c[2] * amb[2], 1)
+        clear = bsdf.inputs['Transmission Weight']
+        if clear.links or clear.default_value > 0.0:
+            _fade(nt, clear, emit.inputs['Strength'])
         add = nt.nodes.new('ShaderNodeAddShader')
         add.location = (x + 300, y - 100)
         nt.links.new(shaded, add.inputs[0])
@@ -725,6 +735,8 @@ class MaterialBuilder:
         if shader is None or shader.get('socket_out') is None:
             return False
         nt.links.new(shader['socket_out'], out.inputs['Surface'])
+        if shader.get('absorption'):
+            self._absorb(nt, out, *shader['absorption'])
         # Surface.Normal and Surface.Bump shade every material of the surface
         for dst, dsti, s, so in surf.links:
             if dsti not in ('Normal', 'Bump') or dst not in surf.nodes \
@@ -738,6 +750,20 @@ class MaterialBuilder:
                     self._set_normal(nt, n, src_bl, so)
         self._wire_normals(nt)
         return True
+
+    @staticmethod
+    def _absorb(nt, out, left, distance):
+        """Colour glass by its depth: `left` of the light is left after
+        `distance` metres (measured: exactly that, to the power of depth)."""
+        depth = [-math.log(max(1e-4, min(1.0, c))) / max(1e-6, distance) for c in left]
+        if max(depth) < 1e-6:
+            return
+        n = nt.nodes.new('ShaderNodeVolumeAbsorption')
+        n.label = 'LW transmittance'
+        n.location = (out.location[0] - 250, out.location[1] - 250)
+        n.inputs['Density'].default_value = max(depth)
+        n.inputs['Color'].default_value = (*(1.0 - d / max(depth) for d in depth), 1.0)
+        nt.links.new(n.outputs[0], out.inputs['Volume'])
 
     # -- normals and bump
     def _set_normal(self, nt, bsdf, src, src_out):
@@ -754,7 +780,9 @@ class MaterialBuilder:
 
     def _add_bump(self, bsdf, src, src_out, height=1.0):
         """Note a node's bump for a BSDF; bumps add up."""
-        if src_out != 'Bump' or not src.get('bumps'):
+        if src.get('bumps') == [] and src_out == src.get('bump_out', 'Bump'):
+            return                              # wired, but flat
+        if src_out != src.get('bump_out', 'Bump') or not src.get('bumps'):
             self.unsupported.add('bump that does not come from an Image node')
             return
         self.bumps.setdefault(bsdf.name, []).extend(
@@ -823,7 +851,7 @@ class MaterialBuilder:
         Bump output. In LightWave a tile's size in metres and the picture's
         in pixels make no difference; Blender's Bump works in metres, hence
         the tile size."""
-        if raw and not self.linear_8bit:       # loaded as data, LightWave converts it
+        if raw and not (self.linear_8bit or self.srgb_data):    # loaded as data, LightWave converts it
             g = nt.nodes.new('ShaderNodeGamma')
             g.inputs['Gamma'].default_value = 2.2
             g.location = (x + 200, -250)
@@ -928,7 +956,7 @@ class MaterialBuilder:
         return {'node': True, 'projection': _PROJECTIONS.get(img['projection'], layers.FRONT),
                 'axis': img['axis'], 'uv': img['uv'], 'center': img['position'],
                 'size': tuple(c or 1.0 for c in img['scale']), 'rotation': img['rotation'],
-                'repeat': (img['u_repeat'], img['v_repeat'])}
+                'repeat': (img['u_repeat'], img['v_repeat']), 'reference': img['reference']}
 
     def _planar_normal(self, nt, img, color, x):
         """Normal socket of a NormalMap node with planar projection.
@@ -937,13 +965,17 @@ class MaterialBuilder:
         normal along the lines of equal v and u on the surface. Measured
         against LightWave 2019 on tilted panels."""
         layer = self._projection(img)
-        # the picture's axes in object space: texture axes turned back
-        s, t = {0: ((0, 1, 0), (0, 0, 1)), 1: ((1, 0, 0), (0, 1, 0))}.get(
-            img['axis'], ((1, 0, 0), (0, 0, 1)))
-        s, t = Vector(s), Vector(t)
-        for axis, angle in reversed(layers.LayerStack.rotation_steps(layer)):
-            turn = Matrix.Rotation(-angle, 3, axis[0])
-            s, t = turn @ s, turn @ t
+        ls = layers.LayerStack(self, nt, None, None)
+
+        def sides(axis):
+            """The picture's axes in object space: texture axes turned back."""
+            s, t = {0: ((0, 1, 0), (0, 0, 1)), 1: ((1, 0, 0), (0, 1, 0))}.get(
+                axis, ((1, 0, 0), (0, 0, 1)))
+            s, t = Vector(s), Vector(t)
+            for turn, angle in reversed(ls.rotation_steps(layer)):
+                turn = Matrix.Rotation(-angle, 3, turn[0])
+                s, t = turn @ s, turn @ t
+            return s, t
 
         def vec(op, a, b=None, scale=None):
             n = nt.nodes.new('ShaderNodeVectorMath')
@@ -960,7 +992,10 @@ class MaterialBuilder:
             n = nt.nodes.new('ShaderNodeVectorTransform')
             n.location = (x + 100, -400)
             n.vector_type, n.convert_from, n.convert_to = 'VECTOR', 'OBJECT', 'WORLD'
-            n.inputs[0].default_value = v
+            if hasattr(v, 'is_output'):
+                nt.links.new(v, n.inputs[0])
+            else:
+                n.inputs[0].default_value = v
             return n.outputs[0]
 
         k = max(0.0, img['amplitude'])
@@ -972,6 +1007,16 @@ class MaterialBuilder:
         geo = nt.nodes.new('ShaderNodeNewGeometry')
         geo.location = (x + 100, -550)
         own = geo.outputs['Normal']
+        if layer['projection'] == layers.CUBIC:
+            side, top = ls.cubic_sides(layer)
+            (s, t), (sx, tx), (sy, ty) = sides(2), sides(0), sides(1)
+
+            def pick(a, b, where):
+                return a if a == b else ls.each_mix(a, b, where)
+            s, t = pick(s, sx, side), pick(t, tx, side)
+            s, t = pick(s, sy, top), pick(t, ty, top)
+        else:
+            s, t = sides(img['axis'])
         s, t = world(s), world(t)
         sign = nt.nodes.new('ShaderNodeMath')
         sign.operation = 'SIGN'
@@ -981,7 +1026,7 @@ class MaterialBuilder:
         lean = vec('SCALE', vec('ADD', along_u, along_v), scale=sign.outputs[0])
         return vec('NORMALIZE', vec('ADD', lean, vec('SCALE', own, scale=sep.outputs[2])))
 
-    def _over_background(self, nt, img, res, links, color, alpha, see_through, x):
+    def _over_background(self, nt, surf, img, res, links, color, alpha, see_through, x):
         """Lay an Image node's picture over its background, as LightWave
         does: opacity (the wired one, if any) times the picture's alpha
         mixes them, without limits, by the node's blending mode. Returns the
@@ -989,6 +1034,12 @@ class MaterialBuilder:
         wired = {i for _, i, _, _ in links}
         opacity = img.get('opacity', 1.0)
         blend = img.get('blend', 0)
+        if 'Blending' in wired:
+            # the whole part of the wired value picks the mode; masks (the
+            # only thing seen wired here) stay below 1, which is Normal
+            src = next(surf.nodes.get(s) for _, i, s, _ in links if i == 'Blending')
+            value = _vprm(src.ndta, 'SCLR', 0.0) if src and src.server == 'Scalar' else 0.0
+            blend = int(max(0.0, value))
         if not (wired & {'Opacity', 'Bg Color'} or see_through or blend
                 or abs(opacity - 1.0) > 1e-4):
             return color, None
@@ -1026,6 +1077,103 @@ class MaterialBuilder:
         out = next(o for o in mix.outputs if o.identifier == 'Result_Color')
         return out, amount.outputs[0]
 
+    def _texture_node(self, nt, lw, surf, res, x):
+        """A procedural texture node: its value, times the opacity, lays the
+        foreground over the background colour. Measured in LightWave 2019."""
+        s, c = lw.server, _TEXTURES[lw.server]
+
+        def num(key, default):
+            return _vprm(lw.ndta, c + key, default)
+
+        def flag(key, default=0):
+            return _u4(_find(lw.ndta, c + key) or struct.pack('>I', default))
+        projection = flag('MAP') if s == 'Turbulence2D' else 0
+        layer = {'node': True, 'type': 'PROC', 'projection': _PROJECTIONS.get(projection, layers.UV),
+                 'axis': flag('AXS', 2), 'uv': _s(_find(lw.ndta, 'TUVI') or b'') or None,
+                 'center': num('POS', (0.0,) * 3), 'rotation': num('ROT', (0.0,) * 3),
+                 'size': tuple(k or 1.0 for k in _rgb(num('SCL', 1.0))), 'repeat': (1.0, 1.0),
+                 'reference': _s(_find(lw.ndta, c + 'REF') or b'').replace('(none)', '')}
+        ls = layers.LayerStack(self, nt, None, None)
+        if s == 'Turbulence2D':
+            at = nt.nodes.new('ShaderNodeVectorMath')     # stands in for an image
+            at.operation = 'MULTIPLY'
+            at.label = lw.name
+            at.inputs[1].default_value = (1.0, 1.0, 0.0)
+            ls.image_coords(layer, at)
+            value = ls.turbulence(at.outputs[0], num('FRQ', 3.0), num('CNT', 0.0),
+                                  num('SML', 0.5), flat=True)
+        else:
+            space = ls.texture_space(layer)
+            if s == 'Turbulence':
+                value = ls.turbulence(space, num('FRE', 3.0), num('CON', 0.0), num('SML', 0.5))
+            elif s == 'Turbulent Noise':
+                value = self._turbulent_noise(ls, space, num('OCT', 6.0), num('LAL', 2.0),
+                                              num('INC', 0.5), flag('NOS'))
+            elif s == 'Honeycomb':
+                value = ls.honeycomb(*ls.flat_coords(layer, space), num('LIN', 0.3),
+                                     num('FUZ', 0.3))
+            else:                       # Crumple, Crackle: like noise, same spread
+                mean, spread = (0.46, 0.5) if s == 'Crumple' else (0.29, 0.44)
+                noise = ls.signed_noise(space, 0.17, 2.0, 0.5)
+                value = ls.clamped(ls.math('ADD', ls.math('MULTIPLY', noise, spread), mean))
+                self.unsupported.add(s + ' (approximated with Noise)')
+        if layer['projection'] != layers.UV and not layer['reference']:
+            self.uses_position = True
+        if flag('INV'):
+            value = ls.math('SUBTRACT', 1.0, value)
+        picture = nt.nodes.new('ShaderNodeRGB')
+        picture.label = lw.name
+        picture.location = (x, 0)
+        picture.outputs[0].default_value = (*_rgb(num('FGC', 0.5)), 1.0)
+        img = {'opacity': num('OPC', 1.0), 'blend': flag('MOD'), 'background': num('BGC', 0.0)}
+        color, alpha = self._over_background(
+            nt, surf, img, res, [l for l in surf.links if l[0] == lw.name],
+            picture.outputs[0], value, True, x)
+        res['node'] = picture
+        res['outputs'] = {'Color': color, 'Alpha': alpha}
+        return res
+
+    def _turbulent_noise(self, ls, v, octaves, lacunarity, increment, kind):
+        """The sum (not the average) of octaves of absolute noise."""
+        gain = {0: 1.05, 2: 0.71, 3: 0.8}.get(kind)
+        if gain is None:
+            self.unsupported.add('Turbulent Noise of this noise type (as Perlin)')
+            gain = 1.05
+        total = None
+        for i in range(int(max(1, min(10, math.ceil(octaves))))):
+            part = gain * lacunarity ** (-increment * i) * min(1.0, octaves - i)
+            one = ls.math('MULTIPLY', ls.math('ABSOLUTE', ls.signed_noise(
+                v, lacunarity ** -i, 1.0, 0.5), 0.0), part)
+            total = one if total is None else ls.math('ADD', total, one)
+        return ls.clamped(total)
+
+    def _layer_node(self, nt, lw, surf, res, x, obj_dir):
+        """Color Layer and Scalar Layer nodes: a classic texture stack over
+        the Color or Scalar input."""
+        rgb = lw.server == 'Color Layer'
+        name = 'Color' if rgb else 'Scalar'
+        tree = _find(lw.ndta, 'CTEX' if rgb else 'STEX') or []
+        tree = _find(_find(tree, 'IWAT') or [], 'TBLK') or []
+        stack = [l for l in (layers.parse_lwo3_blok(b, name, surf.clips)
+                             for k, b in tree if k == 'BLOK') if l]
+        ls = layers.LayerStack(self, nt, None, obj_dir)
+        base = nt.nodes.new('ShaderNodeMix')                # passes A on
+        base.data_type = 'RGBA' if rgb else 'FLOAT'
+        base.label = lw.name
+        base.location = (x - 400, 0)
+        next(i for i in base.inputs if i.identifier == 'Factor_Float').default_value = 0.0
+        kind = 'Color' if rgb else 'Float'
+        under = next(i for i in base.inputs if i.identifier == 'A_' + kind)
+        under.default_value = (0.0, 0.0, 0.0, 1.0) if rgb else 0.0
+        out = ls.channel(name, next(o for o in base.outputs if o.identifier == 'Result_' + kind),
+                         stack)
+        self.uses_position |= ls.used_position
+        self.weight_maps |= ls.weight_maps
+        res['node'] = base
+        res['inputs'] = {name: (under, None)}
+        res['outputs'] = {name: out}
+        return res
+
     def _image_texture(self, nt, lw, x, bimg):
         """Image Texture node with the projection of an Image or NormalMap."""
         img = lw.image
@@ -1055,10 +1203,6 @@ class MaterialBuilder:
             layers.LayerStack(self, nt, None, None).image_coords(self._projection(img), n)
             n.extension = extension
             self.uses_position = True
-            if img['falloff']:
-                self.unsupported.add('falloff of a projected picture')
-            if img['reference']:
-                self.unsupported.add('reference object of a projected picture')
         return n
 
     def _make_node(self, nt, lw, x, surf, obj_dir):
@@ -1082,11 +1226,12 @@ class MaterialBuilder:
                     if val is not None:                 # Normal has no value
                         _set_default(sock, val, conv)
                     res['inputs'][lwname] = (sock, conv)
-                if v.get('Luminous', 0) and 'Emission Strength' in n.inputs:
-                    pass
+                n['lw_clear_color'] = True
                 tr = v.get('Transparency') or 0
                 if tr:
                     n.inputs['Transmission Weight'].default_value = tr
+                    res['absorption'] = (v.get('Transmittance') or (1.0, 1.0, 1.0),
+                                         v.get('Transmittance Distance') or 1.0)
             elif s == 'Standard':
                 n['lw_classic_diffuse'] = True
                 col = v.get('Color', (0.8, 0.8, 0.8))
@@ -1133,8 +1278,11 @@ class MaterialBuilder:
                 n.inputs['Transmission Weight'].default_value = 1.0
                 n.inputs['Roughness'].default_value = v.get('Roughness', 0.0)
                 n.inputs['IOR'].default_value = v.get('Refraction Index', 1.5) or 1.5
-                _set_default(n.inputs['Base Color'], v.get('Absorption', (1, 1, 1)), None)
-                res['inputs'] = {'Roughness': (n.inputs['Roughness'], None),
+                _set_default(n.inputs['Base Color'], v.get('Color', (1.0, 1.0, 1.0)), None)
+                res['absorption'] = (v.get('Transmittance') or (1.0, 1.0, 1.0),
+                                     v.get('Transmittance Distance') or 1.0)
+                res['inputs'] = {'Color': (n.inputs['Base Color'], None),
+                                 'Roughness': (n.inputs['Roughness'], None),
                                  'Refraction Index': (n.inputs['IOR'], None),
                                  'Normal': (n.inputs['Normal'], None)}
             else:   # Octane materials: approximate
@@ -1169,11 +1317,11 @@ class MaterialBuilder:
                     nt.links.new(c, com.inputs[i])
                 color = com.outputs[0]
             res['is_normal'] = True
-            if img['projection'] == 0:
+            if img['projection'] in (0, 4):
                 res['outputs'] = {'Normal': self._planar_normal(nt, img, color, x)}
                 return res
             if img['projection'] != 5:
-                self.unsupported.add('normal map projection other than UV or planar')
+                self.unsupported.add('normal map projection other than UV, planar or cubic')
                 return None
             nm = nt.nodes.new('ShaderNodeNormalMap')
             nm.label = lw.name
@@ -1246,7 +1394,7 @@ class MaterialBuilder:
             see_through = bimg is not None and (
                 n.extension == 'CLIP' or bimg.depth in (32, 64, 128))
             color, alpha = self._over_background(
-                nt, img, res, [l for l in surf.links if l[0] == lw.name],
+                nt, surf, img, res, [l for l in surf.links if l[0] == lw.name],
                 color, n.outputs['Alpha'], see_through, x)
             bw = nt.nodes.new('ShaderNodeRGBToBW')
             bw.location = (x + 200, -80)
@@ -1259,6 +1407,113 @@ class MaterialBuilder:
                     if s2 == lw.name and o2 == 'Bump']
             if outs and bimg is not None:
                 res['bumps'] = [self._image_bump(nt, img, picture, data_hint, x)]
+            return res
+
+        if s in _TEXTURES:
+            return self._texture_node(nt, lw, surf, res, x)
+
+        if s in ('Color Layer', 'Scalar Layer'):
+            return self._layer_node(nt, lw, surf, res, x, obj_dir)
+
+        if s == 'Bump Layer':
+            tree = _find(_find(_find(lw.ndta, 'BTEX') or [], 'IWAT') or [], 'TBLK') or []
+            stack = [layers.parse_lwo3_blok(b, 'Bump', surf.clips) for k, b in tree if k == 'BLOK']
+            ls = layers.LayerStack(self, nt, None, obj_dir)
+            total = None
+            for l in stack:
+                if not (l and l['enabled']) or l['type'] == 'IMAP' and not l['image']:
+                    continue
+                height = ls.noise(l) if l['type'] == 'PROC' and l['blend'] in (0, 7) else None
+                if height is None:
+                    self.unsupported.add('Bump Layer of other than procedural textures')
+                    continue
+                # as steep at any texture size
+                h = ls.math('MULTIPLY', height, l['opacity'] * (l['value'] or (0.8,))[0]
+                            * sum(l['size']) / 3)
+                total = h if total is None else ls.math('ADD', total, h)
+            self.uses_position |= ls.used_position
+            # an empty stack is no bump
+            res['bumps'] = [] if total is None else [(total, 1.0, BUMP_LAYER)]
+            return res
+
+        if s in ('Scalar', 'Color'):
+            n = nt.nodes.new('ShaderNodeValue' if s == 'Scalar' else 'ShaderNodeRGB')
+            n.label = lw.name
+            n.location = (x, 0)
+            if s == 'Scalar':
+                n.outputs[0].default_value = _vprm(lw.ndta, 'SCLR', 0.0)
+            else:
+                n.outputs[0].default_value = (*_rgb(_vprm(lw.ndta, 'COLR', 0.0)), 1.0)
+            res['node'] = n
+            res['outputs'] = {s: n.outputs[0]}
+            return res
+
+        if s in ('Add', 'Vec Add', 'Vec Add 4'):
+            names = ('Vec 1', 'Vec 2', 'Vec 3', 'Vec 4') if s == 'Vec Add 4' else ('A', 'B')
+            total = None
+            for k, name in enumerate(names):
+                if total is None or k > 1:
+                    n = nt.nodes.new('ShaderNodeVectorMath')
+                    n.operation = 'ADD'
+                    n.label = lw.name
+                    n.location = (x + 60 * k, 0)
+                    if total is not None:
+                        nt.links.new(total, n.inputs[0])
+                    total = n.outputs[0]
+                sock = n.inputs[min(k, 1)]
+                sock.default_value = _rgb(_vprm(lw.ndta, {'A': 'VADA', 'B': 'VADB'}.get(name, ''),
+                                                0.0))
+                res['inputs'][name] = (sock, None)
+            res['node'] = n
+            res['outputs'] = {'Result': total}
+            res['bumps'] = []                   # bumps wired in add up, too
+            res['bump_out'] = 'Result'
+            return res
+
+        if s == 'Clamp':
+            n = nt.nodes.new('ShaderNodeClamp')
+            n.label = lw.name
+            n.location = (x, 0)
+            n.inputs['Min'].default_value = _vprm(lw.ndta, 'CLPL', 0.0)
+            n.inputs['Max'].default_value = _vprm(lw.ndta, 'CLPH', 1.0)
+            res['node'] = n
+            res['inputs'] = {'In': (n.inputs['Value'], None)}
+            res['outputs'] = {'Out': n.outputs[0]}
+            return res
+
+        if s == 'Fresnel':
+            n = nt.nodes.new('ShaderNodeFresnel')
+            n.label = lw.name
+            n.location = (x, 0)
+            n.inputs['IOR'].default_value = _vprm(lw.ndta, 'FIOR', 1.5)
+            inv = nt.nodes.new('ShaderNodeMath')
+            inv.operation = 'SUBTRACT'
+            inv.location = (x + 200, -100)
+            inv.inputs[0].default_value = 1.0
+            nt.links.new(n.outputs[0], inv.inputs[1])
+            res['node'] = n
+            res['inputs'] = {'Refraction Index': (n.inputs['IOR'], None),
+                             'Normal': (n.inputs['Normal'], 'plain')}
+            res['outputs'] = {'Result': n.outputs[0], 'Inverse': inv.outputs[0]}
+            return res
+
+        if s == 'Input' and any(l[2] == lw.name and l[3] in _INPUTS for l in surf.links):
+            for name in {l[3] for l in surf.links if l[2] == lw.name and l[3] in _INPUTS}:
+                kind, out_name = _INPUTS[name]
+                n = nt.nodes.new(kind)
+                n.label = 'LW ' + name
+                n.location = (x, 0)
+                if name == 'Normal dU':
+                    # lies along the surface: as a normal it is always seen
+                    # edge on (measured with Fresnel, its only use)
+                    n.operation = 'CROSS_PRODUCT'
+                    geo = nt.nodes.new('ShaderNodeNewGeometry')
+                    geo.location = (x - 200, 0)
+                    nt.links.new(geo.outputs['Incoming'], n.inputs[0])
+                    n.inputs[1].default_value = (0.0, 0.0, 1.0)
+                res['outputs'][name] = n.outputs[out_name]
+            res['node'] = n
+            res['only_named'] = True
             return res
 
         if s == 'Vec Mul':
@@ -1340,15 +1595,6 @@ class MaterialBuilder:
             res['outputs'] = {'Color': ca.outputs['Color'], 'Alpha': ca.outputs['Alpha']}
             return res
 
-        if s == 'Crumple':
-            nz = nt.nodes.new('ShaderNodeTexNoise')
-            nz.location = (x, 0)
-            res['node'] = nz
-            res['outputs'] = {'Color': nz.outputs['Color'], 'Alpha': nz.outputs['Fac'],
-                              'Result': nz.outputs['Fac']}
-            self.unsupported.add('Crumple (approximated with Noise)')
-            return res
-
         if s in ('Input', 'Surface'):
             return None
         self.unsupported.add(s)
@@ -1358,18 +1604,23 @@ class MaterialBuilder:
         if src is None or dst is None:
             return
         if dst_in == 'Bump':
-            if dst.get('bump_height') is not None:
+            if dst.get('bump_height') is not None and dst.get('node') is not None:
                 self._add_bump(dst['node'], src, src_out, dst['bump_height'])
             elif dst.get('bumps') and src_out == 'Bump':
                 dst['bumps'] += src.get('bumps') or []
             return
         target = dst['inputs'].get(dst_in)
-        if target is not None and target[0].name == 'Normal':
+        if dst.get('bump_out') and src_out == src.get('bump_out', 'Bump') and src.get('bumps'):
+            dst['bumps'] += src['bumps']
+            return
+        if target is not None and target[0].name == 'Normal' and target[1] != 'plain':
             self._set_normal(nt, dst['node'], src, src_out)
             return
-        if src.get('is_normal'):
+        if src.get('is_normal') and target is not None and target[1] != 'plain':
             return                              # a direction is no colour or value
-        o = src['outputs'].get(src_out) or next(iter(src['outputs'].values()), None)
+        o = src['outputs'].get(src_out)
+        if o is None and not src.get('only_named'):
+            o = next(iter(src['outputs'].values()), None)
         if o is None or target is None:
             return
         sock, conv = target
@@ -1440,7 +1691,35 @@ def classic_highlight(gloss):
     c4 = math.cos(th) ** 4
     a2 = math.tan(th) ** 2 / max(1e-9, math.sqrt(2.0 / c4) - 1.0)
     peak = 1.79 * math.exp(8.63 * (g - 0.1))
-    return math.sqrt(a2), 4.0 * math.pi * a2 * peak
+    # measured in an old scene, whose lights LightWave makes pi times stronger
+    return math.sqrt(a2), 4.0 * a2 * peak
+
+
+def _copy_input(nt, source, target):
+    """Give a socket the link or the value of another."""
+    if source.links:
+        nt.links.new(source.links[0].from_socket, target)
+    else:
+        target.default_value = source.default_value
+
+
+def _fade(nt, clear, strength):
+    """Scale a strength by what transparency leaves of the surface."""
+    left = nt.nodes.new('ShaderNodeMath')
+    left.operation = 'SUBTRACT'
+    left.inputs[0].default_value = 1.0
+    _copy_input(nt, clear, left.inputs[1])
+    mul = nt.nodes.new('ShaderNodeMath')
+    mul.operation = 'MULTIPLY'
+    mul.label = 'LW: less when transparent'
+    _copy_input(nt, strength, mul.inputs[0])
+    nt.links.new(left.outputs[0], mul.inputs[1])
+    nt.links.new(mul.outputs[0], strength)
+
+
+def _rgb(v):
+    """A parameter as three numbers."""
+    return tuple(v[:3]) if isinstance(v, tuple) else (v, v, v)
 
 
 def _set_default(sock, val, conv):

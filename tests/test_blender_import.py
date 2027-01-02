@@ -1,5 +1,6 @@
 """End-to-end import in Blender. Runs when the bpy module is installed
 (pip install bpy) or under `blender -b --python-expr`."""
+import math
 import os
 import sys
 
@@ -112,7 +113,8 @@ def test_animated_properties_and_pivot_rotation(tmp_path):
     for f, zoom in ((0, 2.0), (5, 3.0), (10, 4.0)):
         sc.frame_set(f)
         assert abs(cam.lens - zoom * 7.5) < 1e-4
-        assert abs(lamp.energy - 4 * math.pi * (1 + 2 * f / 10)) < 1e-3
+        # an old scene: LightWave makes its lights pi times stronger
+        assert abs(lamp.energy - 4 * math.pi ** 2 * (1 + 2 * f / 10)) < 1e-3
         assert abs(lamp.color[0] - f / 10) < 1e-4 and abs(lamp.color[1] - 0.5) < 1e-6
     # pivot rotation: world rotation = Rpivot @ R (LightWave T * Rp * R * S)
     sc.frame_set(5)
@@ -280,26 +282,36 @@ def test_static_channels_of_partly_animated_items(tmp_path):
     assert sc.render.pixel_aspect_y == 1.0
 
 
-def test_classic_diffuse_is_lightwave_bright(legacy_dir):
-    """Classic/Standard surfaces: pi x diffuse on camera rays (1 on diffuse
-    bounces) and LightWave's highlight; physical with colour matching off."""
+def test_old_scenes_are_lightwave_bright(legacy_dir):
+    """Old scenes have lights pi times stronger, except with colour matching
+    off. The materials have no part in it."""
     from lightwave_scene_importer import build_blender
     scene = str(legacy_dir / 'Scenes' / 'old.lws')
 
-    def material(name, **kw):
+    def imported(**kw):
         bpy.ops.wm.read_factory_settings(use_empty=True)
         build_blender.import_lws(scene, **kw)
-        return next(m for m in bpy.data.materials if m.name.startswith(name))
+        lamps = [ob.data for ob in bpy.data.objects if ob.type == 'LIGHT']
+        assert lamps
+        return [l.energy / l['lw_intensity'] for l in lamps if l['lw_intensity']]
 
-    plain = material('Glow', match_color=False)
-    assert not any(n.label == 'LW diffuse (x pi)' for n in plain.node_tree.nodes)
-    for name in ('Glow', 'Body'):
-        mat = material(name)
-        nodes = mat.node_tree.nodes
-        mix = next(n for n in nodes if n.label == 'LW diffuse (x pi)')
-        bsdf = next(n for n in nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled')
-        assert bsdf.inputs['Base Color'].links[0].from_node == mix
-        assert any(n.bl_idname == 'ShaderNodeLightPath' for n in nodes)
+    physical, old = imported(match_color=False), imported()
+    assert [a / b for a, b in zip(old, physical)] == pytest.approx([math.pi] * len(old))
+
+
+@pytest.mark.parametrize('version, kind, per_intensity', [
+    (5, 0, math.pi), (8, 0, 1.0), (5, 1, 4 * math.pi ** 2), (8, 1, 4 * math.pi),
+    (8, 2, 4 * math.pi), (8, 4, math.pi), (5, 4, math.pi ** 2)])
+def test_light_strength(tmp_path, version, kind, per_intensity):
+    """Lights of scenes before LightWave 2018 are pi times stronger there,
+    and an area light sends its power out of one side."""
+    from lightwave_scene_importer import build_blender
+    p = tmp_path / 'lit.lws'
+    p.write_text(f'LWSC\n{version}\n\nAddLight 20000000\nLightName Lamp\nLightType {kind}\n'
+                 'LightIntensity 2\n')
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    build_blender.import_lws(str(p))
+    assert bpy.data.objects['Lamp'].data.energy == pytest.approx(2 * per_intensity, rel=1e-5)
 
 
 def test_lightwave5_amiga_scene(tmp_path):
@@ -430,3 +442,17 @@ def test_bone_weights_limited_only_in_limited_mode(mode, bones_used):
     w = bones.compute_weights(owner, infos, layer, (0, 0, 0))
     assert (w[:, 0] > 0).sum() == bones_used
     assert abs(w.sum() - 1) < 1e-9
+
+
+def test_more_uv_maps_than_blender_holds(capsys):
+    """The ninth UV map is left out; it stopped the whole import."""
+    import types
+    import numpy as np
+    from lightwave_scene_importer import build_blender
+    layer = types.SimpleNamespace(
+        points=np.array([(0, 0, 0), (0, 1, 0), (1, 0, 0)], dtype=np.float32), polys=[[0, 1, 2]],
+        surf_tag=None, morph_maps={}, normal_disc={}, normal_map={},
+        uv_maps={f'map{i}': {0: (0.5, 0.5)} for i in range(9)}, uv_discont={})
+    mesh = build_blender._build_mesh('many', layer, [0], (0, 0, 0), {}, sorted(layer.uv_maps))
+    assert [u.name for u in mesh.uv_layers] == [f'map{i}' for i in range(8)]
+    assert 'map8' in capsys.readouterr().out

@@ -30,7 +30,7 @@ node graphs, lights, cameras and colour-space settings.
 | **Subpatches** | Subdivision Surface modifier at the scene's subpatch levels; in mixed layers only the subpatch faces are subdivided |
 | **Hierarchy & motion** | Parenting, item pivots as object origins, animation baked with LightWave's own TCB / Hermite / Bezier / Linear / Stepped envelope math and pre/post behaviours; channel values stay identical to LightWave's |
 | **Bones & IK** | One armature per boned object; LightWave bone weights (inverse-distance falloff, limited bones, strength, weight maps); IK goals and anchors as Blender IK constraints, so the IK stays live |
-| **Materials** | LWO3 node surfaces (Principled BSDF, Standard, Conductor, Dielectric, Image, NormalMap, Gradient, Incidence, Occlusion, Vec Mul, Vertex Color; pictures layered over each other with opacity, alpha and blending modes; combined with Multiply Material and Add Materials), bump and normal maps, UDIM tile sets, UV, planar, cylindrical, spherical and cubic projection, and LWO2 classic surfaces; classic texture layers (on classic surfaces and inside Standard nodes) with UV, planar, cylindrical, spherical and cubic image projection (with repeats), Turbulence / Fractal Noise, opacity and blending modes |
+| **Materials** | LWO3 node surfaces (Principled BSDF, Standard, Conductor, Dielectric, Image, NormalMap, Gradient, Turbulence, Turbulence2D, Turbulent Noise, Honeycomb, Incidence, Fresnel, Occlusion, Color / Scalar / Bump Layer, Scalar, Color, Add, Clamp, Vec Add, Vec Mul, Vertex Color; pictures layered over each other with opacity, alpha and blending modes; combined with Multiply Material and Add Materials), bump and normal maps, UDIM tile sets, UV, planar, cylindrical, spherical and cubic projection, also from a reference object, glass coloured by its depth, and LWO2 classic surfaces; classic texture layers (on classic surfaces and inside Standard nodes) with UV, planar, cylindrical, spherical and cubic image projection (with repeats), Turbulence, Fractal Noise and Honeycomb, opacity, alpha layers and blending modes |
 | **Textures** | Found by their stored path, then by file name anywhere in the content folder, so moved files and textures shared between projects still resolve |
 | **Cameras** | Zoom factor and aperture, resolution, depth of field; target items become Track To constraints |
 | **Lights** | Distant, point, spot, area and linear lights with colour, intensity, cone and soft edge, and shadows on or off; LightWave falloff modes (off, linear, inverse distance, inverse distance²) via Cycles light nodes |
@@ -162,6 +162,9 @@ be used in scripts.
   item reaches its Goal Object within its joint limits. LightWave's solver
   is incremental and frequently stops short, so the default keeps the
   keyframed angles instead.
+- **Light strength:** LightWave 2018 and later shade physically, and make the
+  lights of older scenes (scene version 6 and below) π times stronger to keep
+  their look. The importer does the same, for every surface.
 - **Ambient light:** LightWave's ambient colour × intensity lights every
   surface evenly, with no shadows. Each material gets an emission term of
   surface colour × ambient on top of its shading, which gives the same result.
@@ -172,14 +175,17 @@ Approximated or not converted yet:
 
 - SkyTracer2 sky, image filters (HDR Expose etc.), volumetrics and fog
 - Object dissolve below 100%
-- Octane materials, Crumple and other procedural textures (approximated);
-  noise procedurals are close but not identical to LightWave's
+- Octane materials, Crumple, Crackle and other procedural textures
+  (approximated). Turbulence and the other noises have LightWave's strength
+  and detail, but the pattern itself is Blender's
 - Gradient layers with inputs other than weight map, slope or incidence
   angle; shader layers inside surfaces; front projection (shown as cubic)
-- Pictures projected from a reference object (placed as if from the object
-  itself) or with falloff; normal maps projected other than by UV or planar;
-  the Image node's rarer blending modes
-- Bump from nodes other than Image; Multiply Material by a colour (its
+- An animated reference object (its textures stay as at the imported frame),
+  and reference objects of classic texture layers; normal maps with
+  cylindrical or spherical projection, and cubic ones can be off on sides
+  that lean far away; the Image node's rarer blending modes, and Divide
+  blending of texture layers
+- Bump from nodes other than Image and Bump Layer (procedurals only); Multiply Material by a colour (its
   brightness is used); displacement wired to the Surface node
 - Principled surfaces leaning far from the light can be up to about 10%
   brighter or darker than in LightWave, whose diffuse formula differs
