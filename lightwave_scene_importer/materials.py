@@ -11,9 +11,11 @@ are converted to a Principled BSDF as well.
 """
 import math
 import os
+import re
 import struct
 
 from . import ilbm, layers
+from .content import UDIM
 
 try:
     import bpy
@@ -119,6 +121,19 @@ def _vprm(tree, key, default):
 # ------------------------------------------------------------------ parse
 
 
+def _clip_path(clip):
+    """Image path of a CLIP form (None if it has no file). The tile number
+    of a UDIM tile set becomes <UDIM>."""
+    for kind, v in clip or []:
+        if kind not in ('STIL', 'ISEQ', 'UDIM') or not isinstance(v, list):
+            continue
+        path = _s(_find(v, '    ') or b'')
+        if kind == 'UDIM':
+            path = re.sub(r'1\d{3}(?=\.[^./\\]*$)', UDIM, path)
+        return path or None
+    return None
+
+
 class LWNode:
     def __init__(self, server, name, ndta):
         self.server = server
@@ -127,7 +142,7 @@ class LWNode:
         self.values = _attr_values(self.ndta) if self.ndta else {}
         self.image = None
         self.gradient = None
-        if server == 'Image':
+        if server in ('Image', 'NormalMap'):
             self._parse_image()
         elif server == 'Gradient':
             self._parse_gradient()
@@ -155,12 +170,9 @@ class LWNode:
         t = self.ndta
         img = {}
         iimg = _find(t, 'IIMG')
-        if iimg:
-            clip = _find(iimg, 'CLIP')
-            if clip:
-                stil = _find(clip, 'STIL') or _find(clip, 'ISEQ')
-                if stil:
-                    img['path'] = _s(_find(stil, '    ') or b'')
+        path = _clip_path(_find(iimg, 'CLIP')) if iimg else None
+        if path:
+            img['path'] = path
         img['uv'] = _s(_find(t, 'IUVI') or b'') or None
         imap = _find(t, 'IMAP')
         img['projection'] = _u4(imap) if imap else 5
@@ -176,6 +188,10 @@ class LWNode:
         img['v_tile'] = _u4(_find(t, 'IVTL') or b'\0\0\0\1')
         img['u_repeat'] = _vprm(t, 'IUTD', 1.0)
         img['v_repeat'] = _vprm(t, 'IVTD', 1.0)
+        img['amplitude'] = _vprm(t, 'IBMP', 1.0)         # bump / normal strength
+        # NormalMap: flipped channels (Y is a DirectX map)
+        img['flip'] = tuple(bool(_u4(_find(t, k) or b'\0\0\0\0'))
+                            for k in ('IINX', 'IINY', 'IINZ'))
         img['pixel_blend'] = bool(_u4(_find(t, 'IPIX') or b'\0\0\0\1'))
         self.image = img
 
@@ -350,11 +366,9 @@ def read_surfaces(lwo_path):
         if cid == b'FORM' and b[i + 8:i + 12] == b'CLIP':
             t = _tree(b, i + 12, i + 8 + sz)
             idx = _find(t, '    ')
-            for k, v in t:
-                if k in ('STIL', 'ISEQ') and isinstance(v, list) and idx:
-                    path = _find(v, '    ')
-                    if path:
-                        clips[_u4(idx)] = _s(path)
+            path = _clip_path(t)
+            if path and idx:
+                clips[_u4(idx)] = path
         elif cid == b'FORM' and b[i + 8:i + 12] == b'SURF':
             s = parse_surface(b, i + 12, i + 8 + sz)
             if s is not None:
@@ -366,6 +380,17 @@ def read_surfaces(lwo_path):
 
 
 # ------------------------------------------------------------------ build
+
+# Measured on LightWave 2019 renders (dev/make_node_test.py). An Image node's
+# bump turns the normal N into N (1 - BUMP_FLATTEN a H) - BUMP_SLOPE a grad H,
+# with H the picture's brightness put through an sRGB decode (on top of the
+# scene's own colour conversion; a power of BUMP_GAMMA is within 1%), a the
+# amplitude, and the gradient per UV tile. A normal map's direction takes the
+# place of the first N only. OCCLUSION_OPEN is what an Occlusion node gives in the open.
+BUMP_GAMMA = 2.3
+BUMP_SLOPE = 0.044
+BUMP_FLATTEN = 0.21
+OCCLUSION_OPEN = 1.128
 
 # LightWave Principled BSDF input -> (Blender input, converter)
 _PRINCIPLED = {
@@ -417,7 +442,8 @@ class MaterialBuilder:
             return None
         key = (full, data)
         if key not in self.images:
-            img = _load_image(full)
+            img = (self._load_tiles(path, hint_dir) if UDIM in path
+                   else _load_image(full))
             if img is None:
                 self.log(f'  unreadable image: {path}')
                 return None
@@ -431,8 +457,30 @@ class MaterialBuilder:
             self.images[key] = img
         return self.images[key]
 
+    def _load_tiles(self, path, hint_dir):
+        """A UDIM tile set as one tiled image."""
+        tiles = self.resolver.resolve_tiles(path, hint_dir)
+        first = min(tiles)
+        img = _load_image(tiles[first])
+        if img is None:
+            return None
+        folder, name = os.path.split(tiles[first])
+        at = len(os.path.basename(path.replace('\\', '/')).split(UDIM, 1)[0])
+        img.source = 'TILED'
+        img.filepath = os.path.join(folder, name[:at] + UDIM + name[at + 4:])
+        have = {t.number for t in img.tiles}
+        for n in sorted(set(tiles) - have):
+            img.tiles.new(tile_number=n)
+        for t in list(img.tiles):
+            if t.number not in tiles and len(img.tiles) > 1:
+                img.tiles.remove(t)
+        return img
+
     # -- material
-    def build(self, mat, surf, obj_dir=None):
+    def build(self, mat, surf, obj_dir=None, uv_size=None):
+        """uv_size: function giving the metres one UV tile covers on this
+        surface, for a UV map name (bump needs it)."""
+        self.uv_size = uv_size or (lambda uv: 1.0)
         if bpy.app.version < (5, 0, 0):      # always on from Blender 5
             mat.use_nodes = True
         nt = mat.node_tree
@@ -574,6 +622,8 @@ class MaterialBuilder:
         for l in list(spec_in.links):
             nt.links.remove(l)
         spec_in.default_value = 0.0
+        for l in n.inputs['Normal'].links:
+            nt.links.new(l.from_socket, gl.inputs['Normal'])
         out = n.outputs[0]
         targets = [l.to_socket for l in out.links]
         add = nt.nodes.new('ShaderNodeAddShader')
@@ -585,25 +635,28 @@ class MaterialBuilder:
 
     def _add_ambient(self, nt, out):
         """Surface colour (already scaled by diffuse) times the ambient
-        light, emitted on top of the shaded result, as LightWave adds it."""
-        if not out.inputs['Surface'].links:
-            return
-        shaded = out.inputs['Surface'].links[0].from_socket
-        bsdf = shaded.node if shaded.node.bl_idname == 'ShaderNodeBsdfPrincipled' else next(
-            (n for n in nt.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled'), None)
-        if bsdf is None:
+        light, emitted on top of the shaded result, as LightWave adds it.
+        Done per BSDF, so combined materials add or tint it too."""
+        for n in [n for n in nt.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled']:
+            self._add_ambient_to(nt, n)
+
+    def _add_ambient_to(self, nt, bsdf):
+        shaded = bsdf.outputs[0]
+        targets = [l.to_socket for l in shaded.links]
+        if not targets:
             return
         amb = self.ambient
+        x, y = bsdf.location
         emit = nt.nodes.new('ShaderNodeEmission')
         emit.label = 'LW ambient'
-        emit.location = (out.location[0] - 200, out.location[1] - 250)
+        emit.location = (x + 200, y - 250)
         base = bsdf.inputs['Base Color']
         if base.links:
             mul = nt.nodes.new('ShaderNodeMix')
             mul.data_type = 'RGBA'
             mul.blend_type = 'MULTIPLY'
             mul.inputs['Factor'].default_value = 1.0
-            mul.location = (emit.location[0] - 200, emit.location[1])
+            mul.location = (x, y - 250)
             nt.links.new(base.links[0].from_socket, mul.inputs['A'])
             mul.inputs['B'].default_value = (amb[0], amb[1], amb[2], 1)
             nt.links.new(mul.outputs['Result'], emit.inputs['Color'])
@@ -611,10 +664,11 @@ class MaterialBuilder:
             c = base.default_value
             emit.inputs['Color'].default_value = (c[0] * amb[0], c[1] * amb[1], c[2] * amb[2], 1)
         add = nt.nodes.new('ShaderNodeAddShader')
-        add.location = (out.location[0] - 100, out.location[1] - 100)
+        add.location = (x + 300, y - 100)
         nt.links.new(shaded, add.inputs[0])
         nt.links.new(emit.outputs[0], add.inputs[1])
-        nt.links.new(add.outputs[0], out.inputs['Surface'])
+        for t in targets:
+            nt.links.new(add.outputs[0], t)
 
     def _build_nodes(self, nt, out, surf, obj_dir):
         # which node feeds Surface.Material?
@@ -625,6 +679,8 @@ class MaterialBuilder:
         if src is None:
             return False
         made = {}
+        self.normals = {}           # BSDF node name -> normal socket
+        self.bumps = {}             # BSDF node name -> [(height, amplitude, tile size)]
 
         def make(name, x):
             if name in made:
@@ -632,6 +688,10 @@ class MaterialBuilder:
             lw = surf.nodes.get(name)
             if lw is None:
                 return None
+            if lw.server in ('Multiply Material', 'Add Materials'):
+                made[name] = None              # guards against a loop
+                made[name] = self._combine(nt, lw, surf, make, x)
+                return made[name]
             made[name] = self._make_node(nt, lw, x, surf, obj_dir)
             # wire its inputs
             y = 300
@@ -649,7 +709,242 @@ class MaterialBuilder:
         if shader is None or shader.get('socket_out') is None:
             return False
         nt.links.new(shader['socket_out'], out.inputs['Surface'])
+        # Surface.Normal and Surface.Bump shade every material of the surface
+        for dst, dsti, s, so in surf.links:
+            if dsti not in ('Normal', 'Bump') or dst not in surf.nodes \
+                    or surf.nodes[dst].server != 'Surface':
+                continue
+            src_bl = make(s, -200)
+            for n in [n for n in nt.nodes if n.bl_idname == 'ShaderNodeBsdfPrincipled']:
+                if src_bl is not None and dsti == 'Bump':
+                    self._add_bump(n, src_bl, so)
+                elif src_bl is not None:
+                    self._set_normal(nt, n, src_bl, so)
+        self._wire_normals(nt)
         return True
+
+    # -- normals and bump
+    def _set_normal(self, nt, bsdf, src, src_out):
+        """Note a node's normal for a BSDF. One the material has of its own
+        stays."""
+        o = src['outputs'].get(src_out) or next(iter(src['outputs'].values()), None)
+        if o is None or bsdf.name in self.normals:
+            return
+        if not src.get('is_normal'):
+            nm = nt.nodes.new('ShaderNodeNormalMap')
+            nt.links.new(o, nm.inputs['Color'])
+            o = nm.outputs['Normal']
+        self.normals[bsdf.name] = o
+
+    def _add_bump(self, bsdf, src, src_out, height=1.0):
+        """Note a node's bump for a BSDF; bumps add up."""
+        if src_out != 'Bump' or not src.get('bumps'):
+            self.unsupported.add('bump that does not come from an Image node')
+            return
+        self.bumps.setdefault(bsdf.name, []).extend(
+            (h, a * height, size) for h, a, size in src['bumps'])
+
+    def _wire_normals(self, nt):
+        """Wire the normals and bumps noted for each BSDF."""
+        def math_node(op, a, b=0.0, c=0.0):
+            n = nt.nodes.new('ShaderNodeMath')
+            n.operation = op
+            n.location = at
+            for s, v in zip(n.inputs, (a, b, c)):
+                if isinstance(v, (int, float)):
+                    s.default_value = v
+                else:
+                    nt.links.new(v, s)
+            return n.outputs[0]
+
+        def vector_node(op, a, b=None, scale=None):
+            n = nt.nodes.new('ShaderNodeVectorMath')
+            n.operation = op
+            n.location = at
+            nt.links.new(a, n.inputs[0])
+            if b is not None:
+                nt.links.new(b, n.inputs[1])
+            if scale is not None:
+                nt.links.new(scale, n.inputs['Scale'])
+            return n.outputs['Value' if op == 'DOT_PRODUCT' else 'Vector']
+
+        for name in dict.fromkeys([*self.normals, *self.bumps]):
+            bsdf = nt.nodes[name]
+            at = (bsdf.location[0] - 200, bsdf.location[1] - 500)
+            normal = self.normals.get(name)
+            if name in self.bumps:
+                # The slope BUMP_SLOPE a grad H / (1 - BUMP_FLATTEN a H) is that
+                # of the height -ln(1 - BUMP_FLATTEN a H) BUMP_SLOPE / BUMP_FLATTEN
+                left = 1.0
+                for h, a, size in self.bumps[name]:
+                    left = math_node('MULTIPLY_ADD', h, -BUMP_FLATTEN * a, left)
+                left = math_node('MAXIMUM', left, 0.05)
+                bump = nt.nodes.new('ShaderNodeBump')
+                bump.label = 'LW bump'
+                bump.location = at
+                bump.inputs['Strength'].default_value = 1.0
+                bump.inputs['Distance'].default_value = (
+                    self.bumps[name][0][2] * BUMP_SLOPE / BUMP_FLATTEN)
+                nt.links.new(math_node('LOGARITHM', left, math.exp(-1)), bump.inputs['Height'])
+                bumped = bump.outputs['Normal']
+                if normal is None:
+                    normal = bumped
+                else:
+                    # LightWave adds the bump's change of the surface's own
+                    # normal N to the normal map's direction
+                    own = nt.nodes.new('ShaderNodeNewGeometry').outputs['Normal']
+                    length = math_node('DIVIDE', left, vector_node('DOT_PRODUCT', bumped, own))
+                    moved = vector_node('SCALE', bumped, scale=length)
+                    change = vector_node('SUBTRACT', moved, own)
+                    normal = vector_node('NORMALIZE', vector_node('ADD', normal, change))
+            sock = bsdf.inputs['Normal']
+            if sock.links and sock.links[0].from_node.bl_idname == 'ShaderNodeBump':
+                sock = sock.links[0].from_node.inputs['Normal']     # under classic bump layers
+            nt.links.new(normal, sock)
+
+    def _image_bump(self, nt, img, color, raw, x):
+        """(height socket, amplitude, metres per tile) of an Image node's
+        Bump output. In LightWave a tile's size in metres and the picture's
+        in pixels make no difference; Blender's Bump works in metres, hence
+        the tile size."""
+        if raw and not self.linear_8bit:       # loaded as data, LightWave converts it
+            g = nt.nodes.new('ShaderNodeGamma')
+            g.inputs['Gamma'].default_value = 2.2
+            g.location = (x + 200, -250)
+            nt.links.new(color, g.inputs['Color'])
+            color = g.outputs['Color']
+        bw = nt.nodes.new('ShaderNodeRGBToBW')
+        bw.location = (x + 350, -250)
+        nt.links.new(color, bw.inputs['Color'])
+        sq = nt.nodes.new('ShaderNodeMath')
+        sq.operation = 'POWER'
+        sq.label = 'LW bump height'
+        sq.location = (x + 500, -250)
+        nt.links.new(bw.outputs['Val'], sq.inputs[0])
+        sq.inputs[1].default_value = BUMP_GAMMA
+        if img.get('projection', 5) == 5:
+            size = self.uv_size(img.get('uv'))
+        else:
+            size = max(abs(c) for c in img.get('scale', (1.0, 1.0, 1.0)))
+        return sq.outputs[0], img.get('amplitude', 1.0), size
+
+    def _tint_shader(self, nt, shader, factor, x, gain=1.0):
+        """A shader times a brightness (a number or a socket) times gain."""
+        parts = []
+        for share in (min(1.0, gain), gain - 1.0):
+            if share <= 0.0:
+                continue
+            f = factor
+            if share != 1.0:
+                if isinstance(f, float):
+                    f *= share
+                else:
+                    m = nt.nodes.new('ShaderNodeMath')
+                    m.operation = 'MULTIPLY'
+                    m.location = (x - 180, 250)
+                    nt.links.new(f, m.inputs[0])
+                    m.inputs[1].default_value = share
+                    f = m.outputs[0]
+            mix = nt.nodes.new('ShaderNodeMixShader')     # with an empty (black) shader
+            mix.label = 'LW Multiply Material'
+            mix.location = (x, 200)
+            if isinstance(f, float):
+                mix.inputs[0].default_value = min(1.0, max(0.0, f))
+            else:
+                nt.links.new(f, mix.inputs[0])
+            nt.links.new(shader, mix.inputs[2])
+            parts.append(mix.outputs[0])
+        if len(parts) == 1:
+            return parts[0]
+        add = nt.nodes.new('ShaderNodeAddShader')
+        add.location = (x + 180, 200)
+        for i, p in enumerate(parts):
+            nt.links.new(p, add.inputs[i])
+        return add.outputs[0]
+
+    def _combine(self, nt, lw, surf, make, x):
+        """Multiply Material and Add Materials, which take whole materials."""
+        ins = {i: (s, o) for d, i, s, o in surf.links if d == lw.name}
+
+        def shader(name):
+            src = make(ins[name][0], x - 400) if name in ins else None
+            return src and src.get('socket_out')
+
+        if lw.server == 'Add Materials':
+            parts = [p for p in (shader('A'), shader('B')) if p]
+            out = parts[0] if parts else None
+            if len(parts) == 2:
+                add = nt.nodes.new('ShaderNodeAddShader')
+                add.label = lw.name
+                add.location = (x, 0)
+                nt.links.new(parts[0], add.inputs[0])
+                nt.links.new(parts[1], add.inputs[1])
+                out = add.outputs[0]
+        else:
+            out = shader('Material')
+            gain = 1.0
+            col = lw.values.get('Color')
+            col = col if isinstance(col, tuple) else (1.0 if col is None else col,) * 3
+            factor = float(0.2126 * col[0] + 0.7152 * col[1] + 0.0722 * col[2])
+            tinted = max(col) - min(col) > 1e-3
+            if 'Color' in ins:
+                name, so = ins['Color']
+                src = make(name, x - 400)
+                outs = src['outputs'] if src else {}
+                factor = outs.get(so) or next(iter(outs.values()), None)
+                gain = (src or {}).get('gain', 1.0)
+                tinted = factor is not None and factor.type == 'RGBA'
+                if tinted:
+                    bw = nt.nodes.new('ShaderNodeRGBToBW')
+                    bw.location = (x - 180, 250)
+                    nt.links.new(factor, bw.inputs['Color'])
+                    factor = bw.outputs['Val']
+            if tinted:
+                self.unsupported.add('coloured Multiply Material (brightness only)')
+            if out is not None and factor is not None:
+                out = self._tint_shader(nt, out, factor, x, gain)
+        return {'node': out and out.node, 'outputs': {'Material': out} if out else {},
+                'inputs': {}, 'socket_out': out}
+
+    def _image_texture(self, nt, lw, x, bimg):
+        """Image Texture node with the projection of an Image or NormalMap."""
+        img = lw.image
+        n = nt.nodes.new('ShaderNodeTexImage')
+        n.label = lw.name
+        n.location = (x, 0)
+        if bimg is not None:
+            n.image = bimg
+        n.interpolation = 'Closest' if not img.get('pixel_blend', True) else 'Linear'
+        n.extension = 'REPEAT' if img.get('u_tile', 1) == 1 else 'EXTEND'
+        if img.get('projection', 5) == 5:
+            if img.get('uv'):
+                uv = nt.nodes.new('ShaderNodeUVMap')
+                uv.uv_map = img['uv']
+                uv.location = (x - 250, -150)
+                vec = uv.outputs['UV']
+                rep = (img.get('u_repeat', 1.0), img.get('v_repeat', 1.0))
+                if rep != (1.0, 1.0):
+                    mp = nt.nodes.new('ShaderNodeMapping')
+                    mp.inputs['Scale'].default_value = (rep[0], rep[1], 1.0)
+                    mp.location = (x - 180, -150)
+                    nt.links.new(vec, mp.inputs['Vector'])
+                    vec = mp.outputs['Vector']
+                nt.links.new(vec, n.inputs['Vector'])
+        else:
+            # planar / cylindrical / spherical / cubic: object-space box
+            tc = nt.nodes.new('ShaderNodeTexCoord')
+            mp = nt.nodes.new('ShaderNodeMapping')
+            tc.location = (x - 450, -150)
+            mp.location = (x - 250, -150)
+            sx, sy, sz = img.get('scale', (1, 1, 1))
+            px, py, pz = img.get('position', (0, 0, 0))
+            mp.inputs['Location'].default_value = (-px / (sx or 1), -pz / (sz or 1), -py / (sy or 1))
+            mp.inputs['Scale'].default_value = (1 / (sx or 1), 1 / (sz or 1), 1 / (sy or 1))
+            nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
+            nt.links.new(mp.outputs['Vector'], n.inputs['Vector'])
+            n.projection = 'BOX' if img.get('projection') == 3 else 'FLAT'
+            self.unsupported.add('non-UV image projection (approximated)')
+        return n
 
     def _make_node(self, nt, lw, x, surf, obj_dir):
         v = lw.values
@@ -666,10 +961,11 @@ class MaterialBuilder:
             if s == 'Principled BSDF':
                 for lwname, (bname, conv) in _PRINCIPLED.items():
                     val = v.get(lwname)
-                    if val is None or bname not in n.inputs:
+                    if bname not in n.inputs:
                         continue
                     sock = n.inputs[bname]
-                    _set_default(sock, val, conv)
+                    if val is not None:                 # Normal has no value
+                        _set_default(sock, val, conv)
                     res['inputs'][lwname] = (sock, conv)
                 if v.get('Luminous', 0) and 'Emission Strength' in n.inputs:
                     pass
@@ -730,6 +1026,57 @@ class MaterialBuilder:
                 n.inputs['Metallic'].default_value = 1.0 if 'Metallic' in s else 0.0
                 self.unsupported.add(s + ' (approximated)')
             res['outputs'] = {'Material': n.outputs['BSDF'], 'Color': n.outputs['BSDF']}
+            h = v.get('Bump Height', 1.0)
+            res['bump_height'] = float(h) if isinstance(h, (int, float)) else 1.0
+            return res
+
+        if s == 'NormalMap':
+            img = lw.image or {}
+            bimg = self.image(img.get('path'), data=True, hint_dir=obj_dir)
+            if bimg is None:                    # an empty map would tilt the surface
+                return None
+            n = self._image_texture(nt, lw, x - 300, bimg)
+            color = n.outputs['Color']
+            if any(img['flip']):
+                sep = nt.nodes.new('ShaderNodeSeparateColor')
+                com = nt.nodes.new('ShaderNodeCombineColor')
+                sep.location, com.location = (x - 20, -150), (x + 260, -150)
+                nt.links.new(color, sep.inputs[0])
+                for i, flip in enumerate(img['flip']):
+                    c = sep.outputs[i]
+                    if flip:
+                        inv = nt.nodes.new('ShaderNodeMath')
+                        inv.operation = 'SUBTRACT'
+                        inv.location = (x + 120, -150 - 60 * i)
+                        inv.inputs[0].default_value = 1.0
+                        nt.links.new(c, inv.inputs[1])
+                        c = inv.outputs[0]
+                    nt.links.new(c, com.inputs[i])
+                color = com.outputs[0]
+            nm = nt.nodes.new('ShaderNodeNormalMap')
+            nm.label = lw.name
+            nm.location = (x + 420, -150)
+            nm.inputs['Strength'].default_value = max(0.0, img['amplitude'])
+            if img.get('projection', 5) == 5 and img.get('uv'):
+                nm.uv_map = img['uv']
+            nt.links.new(color, nm.inputs['Color'])
+            res['node'] = nm
+            res['is_normal'] = True
+            res['outputs'] = {'Normal': nm.outputs['Normal']}
+            return res
+
+        if s == 'Occlusion':
+            # Measured: 1 - occlusion, times OCCLUSION_OPEN, over an
+            # unlimited (mode 0) or a given distance (mode 1)
+            ao = nt.nodes.new('ShaderNodeAmbientOcclusion')
+            ao.label = lw.name
+            ao.location = (x, 300)
+            ranged = _u4(_find(lw.ndta, 'OMDE') or b'\0\0\0\0') == 1
+            ao.inputs['Distance'].default_value = (
+                _vprm(lw.ndta, 'OMAX', 1.0) if ranged else 10000.0)
+            res['node'] = ao
+            res['gain'] = OCCLUSION_OPEN
+            res['outputs'] = {'Out': ao.outputs['AO']}
             return res
 
         if s == 'Image' and not (lw.image or {}).get('path'):
@@ -751,48 +1098,14 @@ class MaterialBuilder:
         if s == 'Image':
             img = lw.image or {}
             data_hint = False
-            n = nt.nodes.new('ShaderNodeTexImage')
-            n.label = lw.name
-            n.location = (x, 0)
             # Is the image used for data (Luma/Alpha into roughness etc.)?
             for dst, dsti, src, so in surf.links:
                 if src == lw.name and so in ('Luma', 'Alpha') or \
                         (src == lw.name and dsti in ('Roughness', 'Metallic', 'Normal',
-                                                     'Specular', 'Bump')):
+                                                     'Specular')):
                     data_hint = True
             bimg = self.image(img.get('path'), data=data_hint, hint_dir=obj_dir)
-            if bimg is not None:
-                n.image = bimg
-            n.interpolation = 'Closest' if not img.get('pixel_blend', True) else 'Linear'
-            n.extension = 'REPEAT' if img.get('u_tile', 1) == 1 else 'EXTEND'
-            if img.get('projection', 5) == 5:
-                if img.get('uv'):
-                    uv = nt.nodes.new('ShaderNodeUVMap')
-                    uv.uv_map = img['uv']
-                    uv.location = (x - 250, -150)
-                    vec = uv.outputs['UV']
-                    rep = (img.get('u_repeat', 1.0), img.get('v_repeat', 1.0))
-                    if rep != (1.0, 1.0):
-                        mp = nt.nodes.new('ShaderNodeMapping')
-                        mp.inputs['Scale'].default_value = (rep[0], rep[1], 1.0)
-                        mp.location = (x - 180, -150)
-                        nt.links.new(vec, mp.inputs['Vector'])
-                        vec = mp.outputs['Vector']
-                    nt.links.new(vec, n.inputs['Vector'])
-            else:
-                # planar / cylindrical / spherical / cubic: object-space box
-                tc = nt.nodes.new('ShaderNodeTexCoord')
-                mp = nt.nodes.new('ShaderNodeMapping')
-                tc.location = (x - 450, -150)
-                mp.location = (x - 250, -150)
-                sx, sy, sz = img.get('scale', (1, 1, 1))
-                px, py, pz = img.get('position', (0, 0, 0))
-                mp.inputs['Location'].default_value = (-px / (sx or 1), -pz / (sz or 1), -py / (sy or 1))
-                mp.inputs['Scale'].default_value = (1 / (sx or 1), 1 / (sz or 1), 1 / (sy or 1))
-                nt.links.new(tc.outputs['Object'], mp.inputs['Vector'])
-                nt.links.new(mp.outputs['Vector'], n.inputs['Vector'])
-                n.projection = 'BOX' if img.get('projection') == 3 else 'FLAT'
-                self.unsupported.add('non-UV image projection (approximated)')
+            n = self._image_texture(nt, lw, x, bimg)
             color = n.outputs['Color']
             if img.get('invert'):
                 inv = nt.nodes.new('ShaderNodeInvert')
@@ -805,6 +1118,11 @@ class MaterialBuilder:
             res['node'] = n
             res['outputs'] = {'Color': color, 'Luma': bw.outputs['Val'],
                               'Alpha': n.outputs['Alpha'], 'Result': color}
+            # bump wired into the node adds to its own
+            outs = [(s2, o2) for d2, i2, s2, o2 in surf.links
+                    if s2 == lw.name and o2 == 'Bump']
+            if outs and bimg is not None:
+                res['bumps'] = [self._image_bump(nt, img, color, data_hint, x)]
             return res
 
         if s == 'Incidence':
@@ -891,8 +1209,19 @@ class MaterialBuilder:
     def _connect(self, nt, src, src_out, dst, lw_dst, dst_in, y):
         if src is None or dst is None:
             return
-        o = src['outputs'].get(src_out) or next(iter(src['outputs'].values()), None)
+        if dst_in == 'Bump':
+            if dst.get('bump_height') is not None:
+                self._add_bump(dst['node'], src, src_out, dst['bump_height'])
+            elif dst.get('bumps') and src_out == 'Bump':
+                dst['bumps'] += src.get('bumps') or []
+            return
         target = dst['inputs'].get(dst_in)
+        if target is not None and target[0].name == 'Normal':
+            self._set_normal(nt, dst['node'], src, src_out)
+            return
+        if src.get('is_normal'):
+            return                              # a direction is no colour or value
+        o = src['outputs'].get(src_out) or next(iter(src['outputs'].values()), None)
         if o is None or target is None:
             return
         sock, conv = target
@@ -902,10 +1231,6 @@ class MaterialBuilder:
             inv.inputs[0].default_value = 1.0
             nt.links.new(o, inv.inputs[1])
             o = inv.outputs[0]
-        if sock.name == 'Normal':
-            nm = nt.nodes.new('ShaderNodeNormalMap')
-            nt.links.new(o, nm.inputs['Color'])
-            o = nm.outputs['Normal']
         nt.links.new(o, sock)
 
     # -- classic surfaces

@@ -183,6 +183,31 @@ def _add_weight_maps(me, layer, polys_idx, names):
         attr.data.foreach_set('value', w)
 
 
+def _uv_size(obj, surf, uvname, sample=2000):
+    """Metres one UV tile covers on a surface: the median over its polygons
+    (a sample of them on big meshes), or 1.0 if it has no such UVs."""
+    sizes = []
+    for layer in obj.layers:
+        cont = layer.uv_maps.get(uvname, {})
+        disc = layer.uv_discont.get(uvname, {})
+        if layer.surf_tag is None or not (cont or disc) or surf not in obj.tags:
+            continue
+        polys = np.flatnonzero(layer.surf_tag == obj.tags.index(surf))
+        for pi in polys[::max(1, len(polys) // sample)].tolist():
+            vs = layer.polys[pi]
+            uv = [disc.get((v, pi)) or cont.get(v) for v in vs]
+            if len(vs) < 3 or None in uv:
+                continue
+            p = layer.points[list(vs)].astype(float)
+            uv = np.array(uv, dtype=float)
+            area = np.linalg.norm(np.cross(p[1:-1] - p[0], p[2:] - p[0]).sum(axis=0))
+            a, b = uv[1:-1] - uv[0], uv[2:] - uv[0]
+            uv_area = abs((a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]).sum())
+            if area > 0 and uv_area > 1e-12:
+                sizes.append((area / uv_area) ** 0.5)
+    return float(np.median(sizes)) if sizes else 1.0
+
+
 class MeshCache:
     def __init__(self, resolver, matbuilder=None):
         self.resolver = resolver
@@ -231,7 +256,9 @@ class MeshCache:
             lws = self.surface(path, surf)
             if self.matbuilder is not None:
                 try:
-                    self.matbuilder.build(m, lws, os.path.dirname(self.lwo(path)._full))
+                    obj = self.lwo(path)
+                    self.matbuilder.build(m, lws, os.path.dirname(obj._full),
+                                          lambda uv: _uv_size(obj, surf, uv))
                 except Exception as e:
                     _log(f'material {surf} ({path}) failed: {e}')
             if lws is not None:

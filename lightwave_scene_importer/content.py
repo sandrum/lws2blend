@@ -4,6 +4,10 @@ No Blender needed, so the importer and tools/check_scene.py find files the
 same way.
 """
 import os
+import re
+
+# stands for the tile number in the path of a UDIM tile set
+UDIM = '<UDIM>'
 
 
 class ContentResolver:
@@ -20,9 +24,26 @@ class ContentResolver:
             for f in fn:
                 self._index.setdefault(f.lower(), []).append(os.path.join(dp, f))
 
+    def resolve_tiles(self, path, hint_dir=None):
+        """{tile number: file} of a UDIM tile set (a path with <UDIM>)."""
+        first = next((f for f in (self.resolve(path.replace(UDIM, str(n)), hint_dir)
+                                  for n in range(1001, 1100)) if f), None)
+        if first is None:
+            return {}
+        folder, name = os.path.split(first)
+        head, tail = os.path.basename(path.replace('\\', '/')).split(UDIM, 1)
+        pat = re.compile(re.escape(head) + r'(1\d{3})' + re.escape(tail) + '$', re.I)
+        hits = ((pat.match(f), f) for f in sorted(os.listdir(folder or '.')))
+        return {int(m.group(1)): os.path.join(folder, f) for m, f in hits
+                if m and m.group(1) != '1000'}
+
     def resolve(self, path, hint_dir=None):
+        """The file for a path, or None. For a tile set, its first tile."""
         if not path:
             return None
+        if UDIM in path:
+            tiles = self.resolve_tiles(path, hint_dir)
+            return tiles[min(tiles)] if tiles else None
         p = path.replace('\\', '/')
         cands = []
         if is_abs_lw_path(p):

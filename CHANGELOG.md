@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+- Multiply Material and Add Materials nodes. Surfaces using them lost their
+  whole node material before. The Occlusion node that usually feeds them
+  becomes Ambient Occlusion.
+- NormalMap nodes, with their UV map, strength and flipped channels (DirectX
+  maps), wired to a material or to the Surface node.
+- Bump from Image nodes, wired to a material or to the Surface node, with the
+  strength LightWave gives it, also together with a normal map.
+- UDIM tile sets load as one tiled image; they were a flat colour before.
+  `tools/check_scene.py` looks for them and for normal maps too.
+- Fix: a normal wired into a Principled BSDF node was ignored.
+- Fix: LightWave's classic specular highlight follows bump and normals.
+- The node features are matched to LightWave 2019 renders of test panels
+  (`dev/make_node_test.py`), which the test suite compares with.
+
 ## 0.6.2 — 2026-12-28
 - Automatic releases raise the patch version (0.6.1 to 0.6.2) instead of the
   minor one. Bigger steps are set with `tools/build_addon.py --set-version`.
